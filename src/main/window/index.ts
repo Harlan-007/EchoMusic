@@ -13,7 +13,14 @@ import {
 import { BrowserWindow, shell, app, nativeTheme, powerSaveBlocker, screen } from 'electron';
 import { join } from 'path';
 import { normalizeClosePreferences, normalizeThemeMode, type ThemeMode } from '../../shared/app';
+import { normalizeDailyQuitSettings } from '../../shared/dailyQuit';
 import { normalizeDevToolsDebugPort } from '../../shared/devTools';
+import {
+  syncStoredLaunchSettings,
+  updateAutoLaunchSetting,
+  updateDailyLaunchSetting,
+} from '../dailyLaunch';
+import { scheduleDailyQuit } from '../dailyQuit';
 import {
   getMainAppSettings,
   setMainAppSetting,
@@ -81,9 +88,9 @@ let isPlaybackActive = false;
 let systemSuspended = false;
 let powerSaveBlockerId = -1;
 
-// 启动时同步开机自启动状态，确保注册表与设置一致
-// dev 模式下 Electron.app 为临时构建产物且未签名，macOS 会拒绝注册登录项，跳过避免报错
-if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: initialSettings.autoLaunch });
+// 启动时从同一份持久化设置校准登录项与计划任务；服务内部串行执行，
+// 不在此模块保存会被备份恢复绕过的副本。
+void syncStoredLaunchSettings();
 
 let win: BrowserWindow | null = null;
 let mainWindowStartup: Promise<void> | null = null;
@@ -395,7 +402,10 @@ export const registerMainWindowPreferenceHandlers = () => {
     },
   );
 
-  ipcRegistry.registerListener('update-theme', (_event, theme: ThemeMode) => {
+  ipcRegistry.registerListener('update-theme', (event, theme: ThemeMode) => {
+    // 只有主窗口拥有应用主题的权威状态；壁纸等只读镜像窗口发送的主题来源可能滞后，
+    // 接受它们会让 nativeTheme 在两种模式间来回切换，造成全窗口深浅色持续闪烁。
+    if (!canUseMainWindow(win) || event.sender !== win.webContents) return;
     currentTheme = normalizeThemeMode(theme);
     setMainAppSetting('theme', theme);
     syncMainWindowBackground();
@@ -412,9 +422,24 @@ export const registerMainWindowPreferenceHandlers = () => {
   });
 
   ipcRegistry.registerListener('update-auto-launch', (_event, enabled: boolean) => {
-    setMainAppSetting('autoLaunch', enabled);
-    // dev 模式下跳过登录项注册（未签名 app 必然被 macOS 拒绝），仅持久化设置
-    if (app.isPackaged) app.setLoginItemSettings({ openAtLogin: enabled });
+    void updateAutoLaunchSetting(Boolean(enabled));
+  });
+
+  ipcRegistry.registerHandler('daily-launch:update', async (event, value: unknown) => {
+    if (!win || event.sender !== win.webContents) {
+      throw new Error('仅主窗口可以修改每日定时启动设置');
+    }
+    return updateDailyLaunchSetting(value);
+  });
+
+  ipcRegistry.registerHandler('daily-quit:update', async (event, value: unknown) => {
+    if (!win || event.sender !== win.webContents) {
+      throw new Error('仅主窗口可以修改每日定时退出设置');
+    }
+    const next = normalizeDailyQuitSettings(value);
+    setMainAppSetting('dailyQuit', next);
+    scheduleDailyQuit(next);
+    return { ok: true, settings: next };
   });
 
   ipcRegistry.registerListener('update-power-save-blocker', (_event, payload) => {

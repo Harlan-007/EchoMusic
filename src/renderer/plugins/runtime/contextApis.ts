@@ -5,6 +5,12 @@ import { createPluginSpectrumSubscription } from './spectrumSubscription';
 import type { EchoPluginDescriptor } from '../../../shared/plugins';
 import type { PluginTaskApi } from '../../../shared/tasks';
 import { createFontApi } from '../../../shared/font';
+import {
+  parseAbLoopRangeInput,
+  type AbLoopRangeInput,
+  type AbLoopSnapshot,
+} from '../../../shared/abLoop';
+import { isWallpaperSurface } from '@/utils/windowSurface';
 import type { AudioSpectrumFrame, AudioSpectrumOptions } from '../../../shared/audioSpectrum';
 import type {
   DesktopLyricCommand,
@@ -48,7 +54,12 @@ import {
   togglePluginFavoriteForSong,
   type PluginFavoriteProviderDefinition,
 } from '../favorites';
-import { registerPluginLyricResolver, type PluginLyricResolverContribution } from '../lyrics';
+import {
+  registerPluginLyricCandidateProvider,
+  registerPluginLyricResolver,
+  type PluginLyricCandidateProviderContribution,
+  type PluginLyricResolverContribution,
+} from '../lyrics';
 import { registerPluginLyricEffect, type PluginLyricEffectContribution } from '../lyricEffects';
 import {
   createTaskOwner,
@@ -267,6 +278,7 @@ export const createPlayerApi = (
     playbackRate: computed(() => getPlayer().playbackRate),
     volume: computed(() => getPlayer().volume),
     playMode: computed(() => getPlayer().playMode),
+    abLoop: computed<AbLoopSnapshot>(() => ({ ...getPlayer().abLoop })),
     audioQuality: computed(() => ({
       effective: getPlayer().getEffectiveAudioQuality(),
       resolved: getPlayer().currentResolvedAudioQuality,
@@ -333,6 +345,29 @@ export const createPlayerApi = (
     setVolume: (volume: number) => getPlayer().setVolume(volume),
     setPlaybackRate: (rate: number) => getPlayer().setPlaybackRate(rate),
     setPlayMode: (mode: PlayMode) => getPlayer().setPlayMode(mode),
+    setAbLoop: (range: AbLoopRangeInput) => {
+      const player = getPlayer();
+      if (isWallpaperSurface()) {
+        throw new Error('壁纸窗口是只读镜像，不能控制播放（setAbLoop）');
+      }
+      const parsed = parseAbLoopRangeInput(range);
+      if (!parsed) {
+        throw new Error('AB 循环需要整数 startMs、endMs 和布尔 enabled');
+      }
+      if (
+        parsed.revision !== undefined &&
+        String(parsed.revision) !== String(player.playbackRequestSeq)
+      ) {
+        throw new Error('播放曲目已切换');
+      }
+      if (!player.abLoop.available) {
+        throw new Error('当前歌曲不支持 AB 循环');
+      }
+      if (!player.configureAbLoop(parsed.startMs, parsed.endMs, parsed.enabled)) {
+        throw new Error('AB 循环区间无效');
+      }
+      return true;
+    },
     setAudioQuality: (quality: AudioQualityValue | null, options?: { refresh?: boolean }) =>
       getPlayer().setCurrentAudioQualityOverride(quality, options),
     setAudioEffect: (effect: AudioEffectValue) => getPlayer().setAudioEffect(effect),
@@ -470,6 +505,23 @@ export const createLyricsApi = (descriptor: EchoPluginDescriptor, deps: RuntimeA
     }
     return deps.addDisposable(
       registerPluginLyricResolver(descriptor.id, contribution, (source, error) => {
+        void deps.reportPluginRuntimeError(descriptor.id, error, source);
+      }),
+    );
+  },
+  /**
+   * 向「选择歌词」提供多个歌词版本：list 返回版本列表，load 按版本 ID 读取歌词。
+   * 默认只作为候选；显式设置 automatic: true 时首个版本才参与自动匹配。
+   */
+  registerCandidateProvider: (
+    id: string,
+    contribution: PluginLyricCandidateProviderContribution,
+  ) => {
+    if (descriptor.manifest.capabilities?.lyrics !== true) {
+      throw new Error('插件未声明歌词解析能力');
+    }
+    return deps.addDisposable(
+      registerPluginLyricCandidateProvider(descriptor.id, id, contribution, (source, error) => {
         void deps.reportPluginRuntimeError(descriptor.id, error, source);
       }),
     );

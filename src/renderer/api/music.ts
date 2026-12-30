@@ -171,6 +171,29 @@ export async function getSongUrl(
 }
 
 /**
+ * 通过 `/song/url` 获取音频直链（128/320 为 MP3，flac 为 FLAC）。
+ * 概念版聚合接口（/song/url/auth/merge）固定带 `need_ogg=1`，会返回 OGG；
+ * 小米音箱等投屏设备使用 `/song/url`（不带 need_ogg）获取 MP3 或（非封锁机型）FLAC 直链，避免 OGG。
+ */
+export async function getSongMp3Url(
+  hash: string,
+  quality: '128' | '320' | 'flac' = '128',
+  options?: SongUrlOptions,
+) {
+  const origin = getCurrentRequestOrigin();
+  return runWithRequestOrigin(origin, () =>
+    request.get('/song/url', {
+      params: {
+        hash,
+        quality,
+        album_id: options?.albumId ?? 0,
+        album_audio_id: options?.albumAudioId ?? 0,
+      },
+    }),
+  );
+}
+
+/**
  * 获取歌曲播放权限/音质信息
  */
 export function getSongPrivilegeLite(hash: string, albumId?: string | number) {
@@ -192,12 +215,12 @@ export function getAudioMetadata(hashes: string[]) {
   });
 }
 
-/** 按专辑歌曲 ID 批量获取歌曲、歌手和专辑信息。 */
-export function getSongMetadata(albumAudioIds: string[]) {
+/** 按专辑歌曲 ID 批量获取元信息；详情页可显式请求附加字段。 */
+export function getSongMetadata(albumAudioIds: string[], fields = 'album_info,base,authors.base') {
   return request.get('/krm/audio', {
     params: {
       album_audio_id: [...new Set(albumAudioIds)].join(','),
-      fields: 'album_info,base,authors.base',
+      fields,
     },
   });
 }
@@ -295,6 +318,13 @@ export function getEverydayRecommend() {
 }
 
 /**
+ * 获取今日额外 VIP 每日推荐（追加 30 首）
+ */
+export function getEverydayMore() {
+  return request.post('/everyday/more', { platform: 'ios' });
+}
+
+/**
  * 获取风格推荐歌曲
  */
 export function getEverydayStyleRecommend(params: EverydayStyleRecommendParams = {}) {
@@ -302,6 +332,28 @@ export function getEverydayStyleRecommend(params: EverydayStyleRecommendParams =
     params: {
       platform: params.platform ?? 'ios',
       ...(params.tagids ? { tagids: params.tagids } : {}),
+    },
+  });
+}
+
+export interface EverydayHistoryParams {
+  mode: 'list' | 'song';
+  history_name?: string;
+  /** YYYYMMDD，mode 为 song 时必传 */
+  date?: string;
+  platform?: 'ios' | 'android';
+}
+
+/**
+ * 获取历史每日推荐日期列表（mode=list）或指定日期歌曲（mode=song）
+ */
+export function getEverydayHistory(params: EverydayHistoryParams) {
+  return request.get('/everyday/history', {
+    params: {
+      mode: params.mode,
+      platform: params.platform ?? 'ios',
+      ...(params.history_name ? { history_name: params.history_name } : {}),
+      ...(params.date ? { date: params.date } : {}),
     },
   });
 }
@@ -379,6 +431,44 @@ export function getSongRanking(albumAudioId: string | number) {
 export function getSongRankingFilter(albumAudioId: string | number, page = 1, pagesize = 30) {
   return request.get('/song/ranking/filter', {
     params: { album_audio_id: albumAudioId, page, pagesize },
+  });
+}
+
+/** 获取歌曲指数、排名和累计听众基础数据。 */
+export function getSongExponent(mixSongId: string | number) {
+  return request.get('/song/exponent', { params: { mixsongid: mixSongId } });
+}
+
+/** 获取歌曲历史榜单记录。 */
+export function getSongExponentRank(albumAudioId: string | number) {
+  return request.get('/song/exponent/rank', { params: { album_audio_id: albumAudioId } });
+}
+
+/** 获取最近 30 天、90 天或近一年（366 天）的歌曲指数趋势。 */
+export function getSongExponentTrend(mixSongId: string | number, lastday: 30 | 90 | 366 = 30) {
+  return request.get('/song/exponent/trend', { params: { mixsongid: mixSongId, lastday } });
+}
+
+/** 获取播放页关联数据（歌曲回忆、我和歌手的听歌回忆等，需登录）。 */
+export function getPlayPageRelated(mixSongId: string | number, singerId: string | number) {
+  return request.get('/play/page/related', {
+    params: { mixsongid: mixSongId, singerid: singerId },
+  });
+}
+
+/**
+ * 获取 KTV 模式背景视频（批量接口，单曲调用传一个 album_audio_id）。
+ * 需登录 Cookie；无正式 MV 时会返回服务端兜底背景视频。
+ */
+export function getKtvBgVideo(albumAudioId: string | number, quality = 2, videoId = 0) {
+  return request.get('/ktv/bg/video', {
+    params: {
+      album_audio_id: albumAudioId,
+      quality,
+      ...(videoId ? { video_id: videoId } : {}),
+    },
+    // 背景视频是可选装饰资源，失败时静默回退普通背景，不弹验证码打断播放
+    skipKugouVerification: true,
   });
 }
 

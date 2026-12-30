@@ -91,6 +91,7 @@ import {
   toDescriptor,
   validateManifest,
 } from './descriptor';
+import { isSameMarketplacePublisher, mergeMarketplaceOffers } from './marketplaceCatalog';
 import { ensurePluginRoot, getPluginRoot, isPathInside } from './path';
 import { createPluginFileApi } from './fs';
 import { createPluginProcessApi } from './process';
@@ -99,6 +100,7 @@ import { requestPluginNetwork } from './network';
 import { PluginTcpError, pluginTcpManager, setPluginTcpLookupProvider } from './tcp';
 import { networkFetch } from '../networkPolicy';
 import { getDohLookup } from '../dohResolver';
+import { EchPolicy, requestWithEch, type EchDiagnostics } from '../echTransport';
 import {
   closePluginWebServer,
   closePluginWebServers,
@@ -754,6 +756,20 @@ export const assertPluginTcpAccess = (pluginId: string) => {
   if (plugin.manifest.capabilities?.tcp !== true) throw new PluginTcpError('插件未声明 TCP 能力');
 };
 
+/** 原生触控板输入门禁：未通过时抛出带原因的 Error，由 IPC 层转换成 { ok: false }。 */
+export const assertPluginTouchpadAccess = (pluginId: string) => {
+  if (getPluginSafeMode()) throw new Error('插件安全模式已开启');
+  const plugin = findPlugin(pluginId);
+  if (!plugin) throw new Error('插件不存在');
+  if (plugin.invalid) throw new Error(plugin.error || '插件无效');
+  const compatibilityError = getPluginCompatibilityError(plugin);
+  if (compatibilityError) throw new Error(compatibilityError);
+  if (!plugin.enabled) throw new Error('插件未启用');
+  if (plugin.manifest.capabilities?.nativeTouchpad !== true) {
+    throw new Error('插件未声明原生触控板能力');
+  }
+};
+
 export const requestPluginNetworkForPlugin = (
   pluginId: string,
   options: PluginNetworkRequestOptions,
@@ -1137,6 +1153,66 @@ const normalizeMarketplaceStats = (value: unknown): PluginMarketplaceStats => {
 
 const getMarketplaceStatsKey = (sourceId: string, pluginId: string) => `${sourceId}:${pluginId}`;
 
+// 每次统计 POST 输出一条连接路径摘要：包含普通 HTTPS 结果与后续 ECH 尝试信息，
+// 绝不记录请求体、ECH 配置或自定义 DoH URL。
+const postMarketplaceStatistics = async (
+  url: string,
+  body: string,
+  policy: (typeof EchPolicy)[keyof typeof EchPolicy],
+  timeoutMs: number,
+  query: boolean,
+): Promise<Response> => {
+  const startedAt = Date.now();
+  const writeSummary = (status: number, diagnostics?: EchDiagnostics) => {
+    if (!diagnostics) return;
+    // 非 200 的 2xx/4xx/5xx 同样是已完成传输的有效 HTTP 响应，不应误记为网络层失败。
+    const httpsOk = diagnostics.plainStatus > 0 && !diagnostics.plainError;
+    const echPath = !diagnostics.lookup
+      ? 'not_used'
+      : diagnostics.lookupFailed
+        ? 'lookup_failed'
+        : status > 0
+          ? 'connected'
+          : 'failed';
+    log.info('[PluginMarketplace] statistics transport', {
+      endpoint: query ? 'stats' : 'events',
+      https: httpsOk ? 'ok' : 'failed',
+      httpsStatus: diagnostics.plainStatus,
+      httpsError: diagnostics.plainError || null,
+      ech: echPath,
+      echAttempts: diagnostics.attempts,
+      echDns: !diagnostics.lookup ? 'none' : diagnostics.cached ? 'cache' : 'lookup',
+      echProvider: diagnostics.provider || null,
+      status,
+      elapsedMs: Date.now() - startedAt,
+    });
+  };
+  try {
+    const response = await requestWithEch(url, {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'EchoMusic-Plugin-Marketplace',
+      },
+      body,
+      timeoutMs,
+      policy,
+    });
+    writeSummary(response.status, response.echDiagnostics);
+    return response;
+  } catch (error) {
+    const info = error as { lookupFailed?: boolean; diagnostics?: EchDiagnostics } | null;
+    writeSummary(0, info?.diagnostics);
+    if (info?.lookupFailed) {
+      throw new Error(
+        '无法获取插件统计服务的 ECH 配置：请检查网络连接和「网络设置」中的安全 DNS 服务商，然后手动刷新插件列表。',
+      );
+    }
+    throw error;
+  }
+};
+
 const marketplaceStatsCache = createMarketplaceStatsCache({
   read: () => getKvStorage().get<MarketplaceStatsSnapshot>('plugins:marketplace:stats:v1'),
   write: (snapshot) => getKvStorage().set('plugins:marketplace:stats:v1', snapshot),
@@ -1145,17 +1221,13 @@ const marketplaceStatsCache = createMarketplaceStatsCache({
       error: error instanceof Error ? error.message : String(error),
     }),
   fetch: async (endpoint, plugins) => {
-    const response = await networkFetch(`${endpoint}/v1/plugins/stats`, {
-      method: 'POST',
-      headers: {
-        Accept: 'application/json',
-        'Content-Type': 'application/json',
-        'User-Agent': 'EchoMusic-Plugin-Marketplace',
-      },
-      body: JSON.stringify({ plugins }),
-      // Keep the deadline active while consuming the response body too.
-      signal: AbortSignal.timeout(10_000),
-    });
+    const response = await postMarketplaceStatistics(
+      `${endpoint}/v1/plugins/stats`,
+      JSON.stringify({ plugins }),
+      EchPolicy.OnConnectionFailureReadOnly,
+      10_000,
+      true,
+    );
     if (!response.ok) throw new Error(await getHttpFailureMessage(response, '统计请求失败'));
     const payload = (await response.json()) as { plugins?: unknown };
     if (!Array.isArray(payload?.plugins)) throw new Error('插件统计响应格式错误');
@@ -1197,34 +1269,26 @@ const reportMarketplacePluginInstallEvent = async (
     let lastError: unknown = null;
     for (const url of urlCandidates) {
       try {
-        const response = await fetchWithTimeout(
+        const response = await postMarketplaceStatistics(
           url,
-          {
-            method: 'POST',
-            headers: {
-              Accept: 'application/json',
-              'Content-Type': 'application/json',
-              'User-Agent': 'EchoMusic-Plugin-Marketplace',
+          JSON.stringify({
+            event,
+            plugin: {
+              sourceId: plugin.sourceId,
+              pluginId: plugin.id,
+              version: plugin.version,
+              sourceUrl: plugin.sourceUrl,
+              sourceName: plugin.sourceName,
+              repo: plugin.repo,
+              packagePath: plugin.packagePath,
+              downloadUrl: plugin.downloadUrl,
+              checksum: plugin.checksum,
             },
-            body: JSON.stringify({
-              event,
-              plugin: {
-                sourceId: plugin.sourceId,
-                pluginId: plugin.id,
-                version: plugin.version,
-                sourceUrl: plugin.sourceUrl,
-                sourceName: plugin.sourceName,
-                repo: plugin.repo,
-                packagePath: plugin.packagePath,
-                downloadUrl: plugin.downloadUrl,
-                checksum: plugin.checksum,
-              },
-              error:
-                error instanceof Error ? error.message : typeof error === 'string' ? error : '',
-            }),
-          },
+            error: error instanceof Error ? error.message : typeof error === 'string' ? error : '',
+          }),
+          EchPolicy.OnConnectionFailure,
           PLUGIN_MARKETPLACE_FETCH_TIMEOUT_MS,
-          '插件安装统计上报超时',
+          false,
         );
         if (!response.ok) throw new Error(await getHttpFailureMessage(response, '统计上报失败'));
         // Reading the response must never retry an already accepted increment.
@@ -1759,6 +1823,10 @@ const hydrateMarketplacePlugins = async (
     .map((plugin) => {
       const installed = installedById.get(plugin.id);
       const compatibility = getEchoMusicCompatibility(plugin.manifest);
+      // 更新只沿原发布来源：已安装插件的市场来源仓库必须与当前条目一致
+      const samePublisher = installed
+        ? isSameMarketplacePublisher(installed.installSource, plugin.repo)
+        : false;
       return {
         ...plugin,
         iconUrl: applyGithubProxyUrl(plugin.iconUrl, githubProxyUrl),
@@ -1766,25 +1834,26 @@ const hydrateMarketplacePlugins = async (
         installedVersion: installed?.version ?? '',
         updateAvailable: installed
           ? // 目录版本不兼容（主程序版本或平台）时不视为可更新，由兼容性提示统一解释
+            samePublisher &&
             isMarketplaceUpdateAvailable(compatibility, plugin.version, installed.version)
           : false,
+        replacementAvailable: Boolean(installed) && !samePublisher,
         compatibility,
         stats: getEmptyMarketplaceStats(),
       };
     });
   const statsByKey = await fetchMarketplacePluginStats(hydrated, cachedOnly, refreshStats);
-  return hydrated
-    .map((plugin) => ({
-      ...plugin,
-      stats: statsByKey.get(getMarketplaceStatsKey(plugin.sourceId, plugin.id)) ?? plugin.stats,
-    }))
-    .sort(
-      (left, right) =>
-        right.stats.score - left.stats.score ||
-        right.stats.installCount +
-          right.stats.updateCount -
-          (left.stats.installCount + left.stats.updateCount),
-    );
+  const withStats = hydrated.map((plugin) => ({
+    ...plugin,
+    stats: statsByKey.get(getMarketplaceStatsKey(plugin.sourceId, plugin.id)) ?? plugin.stats,
+  }));
+  return mergeMarketplaceOffers(withStats, sources, installedById).sort(
+    (left, right) =>
+      right.stats.score - left.stats.score ||
+      right.stats.installCount +
+        right.stats.updateCount -
+        (left.stats.installCount + left.stats.updateCount),
+  );
 };
 
 const refreshMarketplaceCatalog = async (
@@ -1851,9 +1920,13 @@ export const addPluginMarketplaceSource = async (
     enabled: input.enabled !== false,
     addedAt: sources.find((source) => source.id === candidate.id)?.addedAt ?? now,
   };
-  const nextSources = [nextSource, ...sources.filter((source) => source.id !== nextSource.id)].sort(
-    (left, right) => Number(right.official) - Number(left.official),
-  );
+  const existingSource = sources.find((source) => source.id === nextSource.id);
+  // 官方源始终在最前，其余新源追加到末尾（决定多源合并的源优先级），已存在源保持原位置
+  const nextSources = existingSource
+    ? sources.map((source) => (source.id === nextSource.id ? nextSource : source))
+    : [...sources, nextSource].sort(
+        (left, right) => Number(right.official) - Number(left.official),
+      );
   saveMarketplaceSources(nextSources);
   getKvStorage().delete(PLUGIN_MARKETPLACE_CACHE_KEY);
   return { ok: true, source: nextSource, sources: nextSources };
@@ -2060,9 +2133,12 @@ export const installPluginFromMarketplace = async (
       githubProxyUrl: options.githubProxyUrl,
       refresh: false,
     });
-    const plugin = marketplace.plugins.find(
-      (item) => item.sourceId === sourceId && item.id === normalizedPluginId,
-    );
+    // 多源合并后每个 ID 只有一条主记录；按请求的源在聚合条目或每源发布条目中查找
+    const merged = marketplace.plugins.find((item) => item.id === normalizedPluginId);
+    const plugin =
+      merged &&
+      (merged.catalogOffers?.find((offer) => offer.sourceId === sourceId) ??
+        (merged.sourceId === sourceId ? merged : null));
     if (!plugin) {
       log.warn('[PluginMarketplace] install target not found', {
         sourceId,

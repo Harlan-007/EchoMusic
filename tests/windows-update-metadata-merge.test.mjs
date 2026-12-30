@@ -761,7 +761,13 @@ test('命令行入口：经符号链接调用时同样执行合并，而不是�
   // 入口判定若直接比较 argv[1] 与 import.meta.url，符号链接会让它不成立：
   // 脚本以 0 退出却不产出文件，发布会带着单架构清单
   const linkPath = path.join(dir, 'merge-link.mjs');
-  await fs.symlink(scriptPath, linkPath);
+  try {
+    await fs.symlink(scriptPath, linkPath);
+  } catch (error) {
+    if (!['EPERM', 'EACCES', 'ENOSYS'].includes(error?.code)) throw error;
+    t.skip('当前环境无创建符号链接的权限');
+    return;
+  }
   const outputPath = path.join(dir, 'latest-merged.yml');
 
   const result = spawnSync(process.execPath, [linkPath, x64Path, arm64Path, outputPath], {

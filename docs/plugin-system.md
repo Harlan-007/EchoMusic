@@ -1,6 +1,6 @@
 # 插件系统
 
-EchoMusic 支持在线插件源和本地插件。插件可以注册页面、侧边栏入口、设置面板、播放器按钮、歌曲菜单、快捷键和后台任务，也可以接入音源、自定义曲目收藏、歌词、实时频谱、独立浮窗、本地文件、SQLite、网络请求、TCP 设备服务、本地 HTTP / WebSocket 服务与备份恢复。
+EchoMusic 支持在线插件源和本地插件。插件可以注册页面、侧边栏入口、设置面板、播放器按钮、歌曲菜单、快捷键和后台任务，也可以接入音源、自定义曲目收藏、歌词、实时频谱、触控板原始输入、独立浮窗、本地文件、SQLite、网络请求、TCP 设备服务、本地 HTTP / WebSocket 服务与备份恢复。
 
 声明 `favorites` 与 `audioSource` 能力的插件可通过 `ctx.player.favorites.registerProvider()` 让自定义曲目接入宿主红心：收藏数据仍由插件存储，宿主负责播放栏、歌词页、Mini、任务栏与 nowPlaying 快照的状态同步和操作反馈。
 
@@ -31,6 +31,41 @@ ctx.events.on('favoritechange', (snapshot) => {
 
 旧版本已持久化的插件队列曲目没有 `pluginSource`，重新入队后才会接入插件收藏。
 
+**曲库版本号与最近播放归并**
+
+曲库歌曲的队列 `id` 可用稳定的自定义字符串。宿主入参顶层的 `songId` 可能来自上游 mapper 的 audio_id，不保证是 MixSongID，入队盖章不会把它转写为 `song_id`。已知酷狗歌曲版本号时，请在曲目顶层显式传入十进制 `mixSongId` 或 `song_id`（均按 MixSongID 口径；`song_id` 优先级最高，支持超出 2^53 的十进制字符串）。最近播放据此合并本机与云端记录，移除时按同一版本号处理云端记录；不要把宿主 `songId` 或插件私有编号放入 `song_id`/`mixSongId`。宿主内部快照以 `song_id`（十进制字符串）保存这一版本号并跨队列/历史往返保留；声明了 `sourceId` 的私有插件源（宿主盖章 `pluginSource`，持久化形态为 `metadata.plugin_source`）与本地文件（`local_path`/`localPath` 非空）不对应云端曲库条目，不会按目录版本号合并到云端记录，也不会对其发送云端历史删除墓碑。`pluginSource`、`metadata.plugin_source`、`metadata.cloud_source.song_id` 通常由宿主在入队/入库时自动维护，插件一般无需手工构造。
+
+**宿主导航与歌曲评论页**
+
+`ctx.ui.navigation` 提供与 EchoMusicNext 对齐的白名单宿主导航（与已暴露的 `ctx.router` 并存，无需额外 capability）：
+
+- `ctx.ui.navigation.available()` 返回当前可用的宿主路由 name 列表，包含 `song-comments` 与 `song-detail` 等内置页（不含登录页、插件自定义页等未开放路由）。
+- `ctx.ui.navigation.navigate(target)` 返回 Promise，成功解析为 `{ name, resourceId, query, canGoBack, canGoForward }`。`target` 仅接受 `name`（白名单内字符串）、`resourceId`（可选字符串，最长 512，含 `:id` 参数的路由必填）、`query`（可选键值均为字符串的对象，最多 32 项，键长 ≤128、值长 ≤4096）和 `replace`（可选布尔）；`name: 'search'` 要求 `query.q` 非空。非法参数抛出带 `code: 'InvalidArgument'` 的错误；路由不可用、缺少 `resourceId` 时抛出 `code: 'Unavailable'`。
+- 落地与成功判定：重复导航到当前目标页（vue-router duplicated）按幂等成功返回快照；`name: 'settings'` 由宿主打开设置对话框而不切换背景路由，守卫中止路由切换属正常路径，特判为成功并返回 `name: 'settings'`；`name: 'home'` 跳转到用户配置的首页入口，只要导航无失败即视为成功，快照 `name` 为实际落地的路由名（如 `ranking`、`home` 或 `sidebar-home`）。其余白名单页面仅在无失败且真正落到目标路由名时成功；被守卫 `return false` 中止或重定向到其它路由时抛出 `code: 'Unavailable'`，不返回伪成功快照。
+- 打开歌曲评论页前先检查 `ctx.ui.navigation.available().includes('song-comments')`（或 `ctx.router.hasRoute('song-comments')`）。使用 `ctx.ui.navigation.navigate({ name: 'song-comments', resourceId: songId, query: { type: 'music', mixSongId: songId, hash } })`，其中 `songId` 为十进制 MixSongID 字符串，未知的 `hash` 可省略。歌曲资料页使用 `song-detail`（同样传 `resourceId: songId`；`song-detail` 与 `song-comments` 的 `query.type` 仅接受 `music`/`playlist`/`album`，省略、为空或非法值均回退按单曲 `music` 处理）。页面落在评论标签页，使用与主界面相同的评论筛选（`commentTab`：`all`/`classify`/`hotword` 及热度/时间顺序）和歌曲操作，可通过 `query.tab` 或 `query.mainTab` 显式切换其他标签页。
+- 也可以直接用 vue-router 跳转同一个路由：`ctx.router.push({ name: 'song-comments', params: { id: songId }, query: { type: 'music', mixSongId: songId, hash } })`（path 为 `/main/comments/:id`）。
+
+**AB 循环**
+
+播放器支持 AB 循环：`ctx.player.abLoop`（computed，读取 `.value`）提供当前歌曲的 `available/enabled/startMs/endMs`，时间使用原曲整数毫秒，未设置为 `-1`。通过 `ctx.player.setAbLoop({ startMs, endMs, enabled })` 一次提交区间和开关；开启时要求 `0 <= startMs < endMs <= durationMs`，传原区间并关闭以保留打点，两点传 `-1` 并关闭以清空，当前歌曲不可用或区间无效时会抛错。`ctx.events.on('abloopchange', payload)`（或 `onAbLoopChange`）在状态变化时派发最新 `payload.abLoop`。当前歌曲切换会清空打点；开启时从 A 点开始，暂停状态保持不变；循环期间暂停跨曲过渡，关闭后沿用用户的歌曲过渡设置。插件歌词页上下文通过 `state.abLoop` 与 `playback.setAbLoop(range)` 提供同样能力，壁纸只读；nowPlaying 快照的 `playback.abLoop` 同步镜像只读状态，对象命令 `{ type: 'abLoop', startMs, endMs, enabled }` 可经 nowPlaying 命令通道提交。
+
+插件可以通过 `ctx.lyrics.registerCandidateProvider(id, { source, list, load })` 向「选择歌词」添加多个版本。需声明 `lyrics` capability，仅主窗口运行时生效。默认只提供候选，不改变智能推荐。打开列表时 `list({ hash, track, duration, request })` 返回带稳定 `id`（`[A-Za-z0-9_.-]`，最长 128）和显示标题 `title` 的数组，可选 `wordTimed` / `scrollable` 布尔提示，最多 64 项且不得携带正文；任一项不合法时整份作废。选中时 `load({ hash, track, candidateId, request })` 返回歌词文本或 `{ content }`。版本列在宿主候选之后，从不被隐式选中，预览时才读取。用户应用后，宿主按曲目、插件、提供方和版本 ID 记住选择；之后播放该曲目时会重新 `list` 确认版本仍在再 `load`，版本不可用时提示并保留选择，不会回退到其它歌词，点击「恢复智能推荐」即可解除。`request.signal` 在超时（单次回调 2.5 秒）、切歌或宿主改用其它歌词、关闭弹窗、切换预览版本、插件停用或重新注册同 id 提供方时中止，弹窗预览、恢复已选版本与自动匹配三条路径一致。回调上下文中的 `preserveCurrent` 表示宿主是否在读取期间保留当前显示的歌词，仅供参考。
+
+例如在线播放时，插件可在用户授权的本地目录中匹配「歌手 - 歌名.lrc」和同名逐字歌词，预览时才读文件，文件访问另需 `localFiles` 能力。注册时显式设置 `automatic: true` 才会让首个版本按 `order` 与 `registerResolver` 一起参与自动匹配：参与自动匹配的提供方会同时开始 `list` + `load`，两步合计 2.5 秒预算，宿主按 `order` 取第一份有效歌词，其余在途读取随即中止，不会逐家串行拖慢在线兜底。原有 `registerResolver` 仍用于直接返回单份歌词。
+
+```js
+ctx.lyrics.registerCandidateProvider('local', {
+  source: '本地歌词',
+  order: 5,
+  list: async ({ track, request }) => {
+    const files = await findLyricFiles(`${track.artist} - ${track.title}`, request.signal);
+    return files.map((file) => ({ id: file.ext, title: file.name, wordTimed: file.ext === 'krc' }));
+  },
+  load: ({ track, candidateId, request }) =>
+    readLyricFile(`${track.artist} - ${track.title}.${candidateId}`, request.signal),
+});
+```
+
 插件还可以提供完整播放页歌词界面。在「设置 → 歌词设置 → 播放页 → 歌词页界面」或歌词页设置中选择；注册不会自动替换当前选择。插件可保留原生歌词页标题栏（并非主窗口搜索导航栏），或自行绘制整个歌词页。切歌、音量、收藏、播放模式、队列以及歌词、音质、音效、评论、添加歌单等操作仍复用宿主能力。插件不可用或渲染失败时切回封面皮肤；设置中的选择会一并重置，需要重新选中该皮肤才会重试。可运行示例见 [歌词页替换示例](../examples/lyrics-page-plugin/README.md)。
 
 ## 安装与安全
@@ -44,7 +79,20 @@ ctx.events.on('favoritechange', (snapshot) => {
 - TCP 支持连接生命周期及单次 read/write/end 的 `AbortSignal`（进行中取消会中止整条连接）、排空发送队列后保留读取能力的 `end()`，以及连接选项 `keepAlive` / `keepAliveInitialDelayMs`。keepalive 默认关闭；end 沿用写入超时。接口定义见 `src/shared/pluginTcp.ts`，用法见下方 TCP 网络 API 文档。
 - 宿主在内存中维护插件清单、启用状态和安全模式，业务 API 的权限检查不会扫描插件目录。启动和刷新插件列表时异步读取清单；安装、更新、卸载及备份恢复/回滚会自动失效并重建对应记录。直接编辑清单或替换插件目录后，需要刷新插件列表或重启应用；失效期间不允许用旧记录继续申请能力。
 - 声明 `backups` 能力的插件可以通过 `ctx.backups` 创建、检查和恢复备份，也可以用 `registerProvider()` 将插件提供的存储位置接入主程序“备份与恢复”界面；创建与恢复均需用户在宿主确认框中授权，备份内容本身不加密。
-- IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回仅系统运行秒数与开机时刻，不含机器名、用户名、路径等本机信息。
+- 声明 `nativeTouchpad` 能力的插件可以通过 `ctx.input.touchpad` 读取 Windows 精确式触控板的原始触点（主窗口与插件浮窗均可用）。未声明时 `getStatus()` / `subscribe()` 直接抛错，主进程订阅时还会再核对安全模式、启用状态、兼容性和能力声明。数据来自 Raw Input，绕过 Chromium 触控板滚动的轴向锁定，能拿到斜向与细微位移；只读不拦截，系统手势与页面滚动照常。只在订阅所属窗口处于焦点时推送，失焦、窗口隐藏或插件停用时补发一帧空触点结束手势；最后一个订阅退出即停止读取设备。帧结构见 `src/shared/touchpad.ts`：坐标归一化到 0..1，附带触点 ID、接触位、防误触位与触控板物理尺寸（毫米，描述符提供时）。抬手以最后一帧中 `tip: false` 的触点标记，设备之后通常直接停报、不发空帧，手势结束应按「没有 `tip` 为真的触点」判断。非 Windows 平台、未接精确式触控板或原生模块缺失时订阅经 `onError` 回报原因，插件应回退到 wheel / pointer 事件。
+
+```js
+const stop = ctx.input.touchpad.subscribe(
+  (frame) => {
+    const fingers = frame.contacts.filter((contact) => contact.tip && contact.confident);
+    if (fingers.length === 2) panBy(centroidDelta(fingers, frame));
+    else endGesture();
+  },
+  { onError: (reason) => useWheelFallback(reason) },
+);
+```
+
+- IPC 通道 `system:get-boot-info` 有意对所有渲染层（含插件窗口）开放，无发送方限制；返回系统运行秒数、开机时刻以及开机自启识别字段（`autoStartArgSupported`、`autoStarted`），不含机器名、用户名、路径等本机信息。字段语义见 [系统启动信息契约](system-boot-info.md)。
 
 ## 壁纸帧率契约
 

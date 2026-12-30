@@ -15,6 +15,8 @@ export default [
       '**/*.d.ts',
       'public/**',
       'server/**',
+      // 下游注入的上游覆盖模块与上游 server 同风格（Node CJS），不参与前端 lint
+      'server-upstream-modules/**',
       // Rust 构建产物，体积可达数 GB，不参与前端 lint
       'native/**/target/**',
       // native 目录内附带的第三方 vendor 代码，不属于本项目源码
@@ -29,6 +31,8 @@ export default [
       '.DS_Store',
       // 本地调试/实验产物，不属于仓库源码
       '.zcode/**',
+      // 本地调试临时产物（由 .git/info/exclude 排除）
+      'tmp/**',
       // native 测试的二进制音频 fixtures（HLS 的 .ts 是 MPEG-TS 段，不是 TypeScript）
       'native/**/tests/fixtures/**',
     ],

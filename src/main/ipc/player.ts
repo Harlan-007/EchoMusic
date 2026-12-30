@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../../shared/audio';
 import { ipcRegistry } from './registry';
 import { showOpenDialogSafely } from './dialogHost';
 import { app } from 'electron';
@@ -87,27 +88,103 @@ export function registerPlayerIpc(ref: PlayerRef): void {
     },
     (message, error) => log.warn(`[DspProviderRegistry] ${message}`, error),
   );
-  ipcRegistry.registerHandler('player:begin-source-change', () => {
+  ipcRegistry.registerHandler(
+    'player:load-lanes',
+    async (
+      _e,
+      urls: string[],
+      requestId?: number,
+      startPosition?: number,
+      options?: AudioLaneOptions,
+    ) => {
+      const load = async () =>
+        (await ref.current?.loadLanes(urls, requestId, startPosition, options)) ?? null;
+      return getOutputHost()?.runLocalPlayback(load) ?? load();
+    },
+  );
+  const laneAttachments = new Map<
+    number | undefined,
+    { controller: PlayerController | null; requestId?: number }
+  >();
+  ipcRegistry.registerHandler(
+    'player:attach-lanes',
+    (_e, urls: string[], requestId?: number, options?: AudioLaneOptions) => {
+      const controller = ref.current;
+      const attachment = { controller, requestId };
+      laneAttachments.set(requestId, attachment);
+      const attach = async () => {
+        // 按换源请求隔离排队令牌，旧歌曲请求不能覆盖新歌曲；同曲取消仍即时生效。
+        if (laneAttachments.get(requestId) !== attachment || ref.current !== controller)
+          return false;
+        return (await controller?.attachLanes(urls, requestId, options)) ?? false;
+      };
+      return (getOutputHost()?.runLocalPlayback(attach) ?? attach()).finally(() => {
+        if (laneAttachments.get(requestId) === attachment) laneAttachments.delete(requestId);
+      });
+    },
+  );
+  ipcRegistry.registerHandler('player:cancel-lane-attachment', (_e, requestId?: number) => {
+    const cancel = () => {
+      for (const [id, attachment] of laneAttachments) {
+        if (attachment.controller === ref.current && (requestId === undefined || id === requestId))
+          laneAttachments.delete(id);
+      }
+      ref.current?.cancelLaneAttachment(requestId);
+    };
+    // 只做本地门禁，取消不排在网络附加或路由连接之后。
+    const output = getOutputHost();
+    if (output) return output.beginLocalSourceChange(cancel);
+    return cancel();
+  });
+  ipcRegistry.registerHandler('player:replace-lane', (_e, slot: number, url: string) =>
+    ref.current?.replaceLane(slot, url),
+  );
+  ipcRegistry.registerHandler('player:set-stem-balance', (_e, position: number) =>
+    ref.current?.setStemBalance(position),
+  );
+  ipcRegistry.registerHandler('player:set-lane-volume', (_e, slot: number, volume: number) =>
+    ref.current?.setLaneVolume(slot, volume),
+  );
+  ipcRegistry.registerHandler(
+    'player:lane-volume',
+    (_e, slot: number) => ref.current?.laneVolume(slot) ?? null,
+  );
+  ipcRegistry.registerHandler(
+    'player:lane-state',
+    (_e, slot: number) => ref.current?.getLaneState(slot) ?? null,
+  );
+  ipcRegistry.registerHandler('player:begin-source-change', (_e, lanes = false) => {
+    if (lanes) {
+      const begin = () => {
+        if (!ref.current) throw new Error('播放器未初始化');
+        return ref.current.beginSourceChange();
+      };
+      // 取消必须即时送达原生层，不能排在被取消的慢装载之后。
+      return getOutputHost()?.beginLocalSourceChange(begin) ?? begin();
+    }
     const output = getOutputHost();
     if (output?.ownsTransport) return output.beginSourceChange();
     if (!ref.current) throw new Error('播放器未初始化');
     return ref.current.beginSourceChange();
   });
 
-  ipcRegistry.registerHandler('player:load', async (_e, url: string, requestId?: number) => {
-    const output = getOutputHost();
-    if (output?.airplayActive) await output.prepareAirplayTrack();
-    if (output?.ownsTransport) return output.load(url, requestId);
-    return (await ref.current?.loadFile(url, requestId)) ?? null;
-  });
+  ipcRegistry.registerHandler(
+    'player:load',
+    async (_e, url: string, requestId?: number, startPosition?: number) => {
+      const output = getOutputHost();
+      if (output?.airplayActive) await output.prepareAirplayTrack();
+      if (output?.ownsTransport) return output.load(url, requestId, undefined, startPosition);
+      return (await ref.current?.loadFile(url, requestId, startPosition)) ?? null;
+    },
+  );
 
   ipcRegistry.registerHandler(
     'player:load-mkv-track',
-    async (_e, url: string, trackId: number, requestId?: number) => {
+    async (_e, url: string, trackId: number, requestId?: number, startPosition?: number) => {
       const output = getOutputHost();
       if (output?.airplayActive) await output.prepareAirplayTrack();
       if (output?.ownsTransport) return output.load(url, requestId, trackId);
-      return (await ref.current?.loadMkvTrack(url, trackId, requestId)) ?? null;
+      return (await ref.current?.loadMkvTrack(url, trackId, requestId, startPosition)) ?? null;
     },
   );
   ipcRegistry.registerHandler(
@@ -207,10 +284,21 @@ export function registerPlayerIpc(ref: PlayerRef): void {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[],
+      auxTrackIds?: number[],
+      auxiliaryCandidateUrls?: string[][],
     ) => {
       if (getOutputHost()?.ownsTransport) return null;
       return (
-        (await ref.current?.prepareNextSource(url, requestId, trackId, normalizationGainDb)) ?? null
+        (await ref.current?.prepareNextSource(
+          url,
+          requestId,
+          trackId,
+          normalizationGainDb,
+          auxUrls,
+          auxTrackIds,
+          ...(auxiliaryCandidateUrls !== undefined ? [auxiliaryCandidateUrls] : []),
+        )) ?? null
       );
     },
   );
@@ -309,6 +397,11 @@ export function registerPlayerIpc(ref: PlayerRef): void {
 
   ipcRegistry.registerHandler('player:set-normalization-gain', async (_e, gainDb: number) => {
     await ref.current?.applyNormalizationGain(gainDb);
+  });
+
+  // 只作用于本机 PCM 输出补偿，不转发给投屏/远程音量路由。
+  ipcRegistry.registerHandler('player:set-output-gain-db', (_e, db: number) => {
+    ref.current?.setOutputGainDb(db);
   });
 
   ipcRegistry.registerHandler(

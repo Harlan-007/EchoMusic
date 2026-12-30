@@ -138,7 +138,14 @@ test('closing search restores the selected label instead of displaying an abando
   await vue.nextTick();
   assert.equal(s.api.searchTerm.value, '');
   assert.equal(s.api.selectedLabel.value, '匹配 5');
-  assert.deepEqual(s.events, []);
+  assert.deepEqual(
+    s.events.filter(([name]) => name === 'update:modelValue'),
+    [],
+  );
+  assert.deepEqual(s.events, [
+    ['update:open', true],
+    ['update:open', false],
+  ]);
 });
 
 test('virtual rows include the option gap without adding a trailing gap', (t) => {
@@ -150,4 +157,15 @@ test('virtual rows include the option gap without adding a trailing gap', (t) =>
   assert.equal(s.api.visibleItems.value[0]?.value, 8);
   s.props.options = [];
   assert.equal(s.api.totalHeight.value, 0);
+});
+
+test('菜单宽度为内边距、勾选列与滚动条预留空间，长选项不被截断', async (t) => {
+  const s = fixture(t);
+  // 触发框比选项文字更宽时也要以文字所需宽度为准
+  s.api.triggerRef.value = { getBoundingClientRect: () => ({ width: 80 }) };
+  s.api.open.value = true;
+  await vue.nextTick();
+  s.flush();
+  // 测量文字宽度 40 + 预留 72 = 112，足以容纳内边距、勾选列与滚动条
+  assert.equal(s.api.menuWidth.value, 112);
 });

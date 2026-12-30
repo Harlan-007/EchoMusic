@@ -1,5 +1,7 @@
+// 仅使用 import type，保持本模块在 Node --experimental-strip-types 直接 ESM 导入时零运行时相对依赖。
 import type { LyricLinePayload } from './lyrics';
 import type { LyricTextConversionMode } from './opencc';
+import type { AbLoopSnapshot } from './abLoop';
 import type { PlaybackClockSnapshot } from './playback';
 import type { ShortcutCommand } from './shortcuts';
 
@@ -19,7 +21,14 @@ export type NowPlayingCommand =
   // 与 MiniPlayerCommand（./miniPlayer）的 adjustVolume 语义一致——两者是独立通道，字段名保持统一。
   | { type: 'seek'; value: number }
   | { type: 'setVolume'; value: number }
-  | { type: 'adjustVolume'; delta: number };
+  | { type: 'adjustVolume'; delta: number }
+  | {
+      type: 'abLoop';
+      startMs: number;
+      endMs: number;
+      enabled: boolean;
+      revision?: string | number;
+    };
 
 /** 所有合法的字符串形式 NowPlayingCommand（来自快捷键与 nowPlaying 扩展命令） */
 export const NOW_PLAYING_COMMANDS = new Set<string>([
@@ -73,11 +82,31 @@ export const isNowPlayingCommand = (value: unknown): value is NowPlayingCommand 
   ) {
     return true;
   }
+  if (cmd.type === 'abLoop') {
+    const range = value as {
+      startMs?: unknown;
+      endMs?: unknown;
+      enabled?: unknown;
+      revision?: unknown;
+    };
+    const isTimestamp = (input: unknown) =>
+      typeof input === 'number' && Number.isInteger(input) && input >= -1 && input <= 1e12;
+    return (
+      isTimestamp(range.startMs) &&
+      isTimestamp(range.endMs) &&
+      typeof range.enabled === 'boolean' &&
+      (range.revision === undefined ||
+        typeof range.revision === 'string' ||
+        (typeof range.revision === 'number' && Number.isFinite(range.revision)))
+    );
+  }
   return false;
 };
 
 export interface NowPlayingPlaybackPayload {
   trackId: string;
+  /** 曲库 album_audio_id：KTV 等需要曲库关联 ID 的镜像窗口使用 */
+  albumAudioId?: string;
   lyricHash: string;
   title: string;
   artist: string;
@@ -92,12 +121,20 @@ export interface NowPlayingPlaybackPayload {
   updatedAt: number;
   seekTimestamp?: number;
   clock?: PlaybackClockSnapshot;
+  /** AB 循环只读镜像状态（主窗口快照写入；插件在壁纸等镜像窗口可读不可写）。 */
+  abLoop?: AbLoopSnapshot;
 }
 
 export interface NowPlayingLyricPayload {
   trackId: string | null;
   revision: number;
   lines: LyricLinePayload[];
+  /**
+   * 纯文本歌词（无时间轴，例如内嵌文本歌词）的静态兜底行，与 lines 同属 trackId。
+   * 壁纸等镜像窗口不自己解析原始文本（那会把上一首的残留当成当前歌词），
+   * 只能靠这里下发的行还原静态兜底；有带时间轴的歌词时恒为空数组。
+   */
+  staticLines?: string[];
   currentIndex: number;
   timeOffset: number;
   /**
@@ -113,6 +150,11 @@ export interface NowPlayingLyricPayload {
   hasTranslation: boolean;
   hasRomanization: boolean;
   mode: NowPlayingLyricsMode;
+  /** 进度条歌词吸附开关，与主窗口「歌词吸附」设置同步 */
+  snapToLyric?: boolean;
+  /** 歌词过滤配置：吸附时跳过被隐藏的行，与主窗口规则一致 */
+  filterEnabled?: boolean;
+  filterPattern?: string;
   isLoading?: boolean;
   tips?: string;
   syncWarning?: boolean;
@@ -128,6 +170,14 @@ export interface NowPlayingAppearancePayload {
   lyricsPageProvider?: string;
   /** 歌词页视图模式（cover/portrait/lyric/amll）。 */
   lyricViewMode?: string;
+  /** 播放页背景样式（solid/mesh/soft/flow/sand/aurora/water/galaxy/dunes）。 */
+  lyricPageBackgroundStyle?: string;
+  /** 背景帧率（0 为不限）。 */
+  lyricPageBackgroundFps?: number;
+  /** 暂停时是否冻结动态背景。 */
+  lyricPageBackgroundFreezeOnPause?: boolean;
+  /** 律动样式是否随低频脉动。 */
+  lyricPageBackgroundBassPulse?: boolean;
   /** 写真皮肤歌词是否收起；壁纸窗口据此与播放页保持一致。 */
   portraitLyricCollapsed?: boolean;
 }
@@ -165,6 +215,7 @@ export const DEFAULT_NOW_PLAYING_LYRIC: NowPlayingLyricPayload = {
   trackId: null,
   revision: 0,
   lines: [],
+  staticLines: [],
   currentIndex: -1,
   timeOffset: 0,
   trackTimeOffset: 0,
@@ -175,6 +226,9 @@ export const DEFAULT_NOW_PLAYING_LYRIC: NowPlayingLyricPayload = {
   hasTranslation: false,
   hasRomanization: false,
   mode: 'none',
+  snapToLyric: true,
+  filterEnabled: false,
+  filterPattern: '',
   tips: '暂无歌词',
 };
 

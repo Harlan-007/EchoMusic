@@ -5,6 +5,7 @@ import type {
   PlaybackDisplayState,
   PlaybackProgressBusyReason,
 } from './playback';
+import type { AbLoopSnapshot } from './abLoop';
 
 export type MiniPlayerExpandDirection = 'down' | 'up';
 
@@ -63,6 +64,7 @@ export interface MiniPlayerPlaybackPayload {
   updatedAt: number;
   seekTimestamp?: number;
   clock?: PlaybackClockSnapshot;
+  abLoop?: AbLoopSnapshot;
 }
 
 export interface MiniPlayerQueueTrack {
@@ -169,6 +171,11 @@ export interface MiniPlayerLyricPayload {
   hasTranslation: boolean;
   hasRomanization: boolean;
   desktopLyricEnabled: boolean;
+  /** 进度条歌词吸附总开关，与主窗口「歌词吸附」设置同步 */
+  snapToLyric?: boolean;
+  /** 歌词过滤配置：吸附时跳过被隐藏的行，与主窗口规则一致 */
+  filterEnabled?: boolean;
+  filterPattern?: string;
   isLoading?: boolean;
   tips?: string;
 }

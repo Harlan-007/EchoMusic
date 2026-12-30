@@ -127,6 +127,7 @@ impl SharedAudio {
                 samples
             })
             .unwrap_or_default();
+        self.set_lane_transition_track_seq(info.seq);
         *boundary = Some(GaplessBoundary {
             remaining_samples: output_samples.saturating_add(decoded_samples),
             fade_samples: fade_frames.saturating_mul(self.mix_format.channels.max(1)),
@@ -136,7 +137,7 @@ impl SharedAudio {
         self.eof.store(false, Ordering::Release);
         self.end_reported.store(false, Ordering::Release);
         self.ao_state.reset();
-        self.output_queue_changed.notify_all();
+        self.wake_output_producer();
         self.decoded_queue_changed.notify_all();
     }
 }

@@ -9,20 +9,28 @@ import { useElementSize } from '@vueuse/core';
 import { useRoute, useRouter } from 'vue-router';
 import {
   getMusicComments,
+  getMusicMainComments,
+  getMusicTopLikedComments,
+  getMusicNewestComments,
   getPlaylistComments,
   getAlbumComments,
   getMusicClassifyComments,
   getMusicHotwordComments,
   getFavoriteCount,
   getCommentCount,
+  type MusicCommentOrder,
 } from '@/api/comment';
-import { getSongPrivilegeLite, getSongRanking, getSongRankingFilter } from '@/api/music';
+import {
+  getSongMetadata,
+  getSongPrivilegeLite,
+  getSongRanking,
+  getSongRankingFilter,
+} from '@/api/music';
 import { mapCommentItem } from '@/utils/mappers';
 import { enrichCommentsWithYoungVip } from '@/utils/commentVipCache';
 import type { Comment } from '@/models/comment';
 import type { Song } from '@/models/song';
-import { completeSongMetadata } from '@/services/songMetadata';
-import { needsSongMetadata } from '@/utils/mappers/songMetadata';
+import { applyMissingSongMetadata, needsSongMetadata } from '@/utils/mappers/songMetadata';
 import { readPositiveId } from '@/utils/mappers/shared';
 import { getSongEffectTags, getSongQualityTags } from '@/utils/song';
 import { buildArtistLinks } from '@/utils/artistLinks';
@@ -38,6 +46,8 @@ import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
 import ActionRow from '@/components/music/DetailPageActionRow.vue';
 import DetailPageError from '@/components/music/DetailPageError.vue';
 import DetailPageSkeleton from '@/components/music/DetailPageSkeleton.vue';
+import SongDataPanel from '@/components/music/SongDataPanel.vue';
+import SongInteractionPanel from '@/components/music/SongInteractionPanel.vue';
 import AddToPlaylistDialog from '@/components/music/AddToPlaylistDialog.vue';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
 import Button from '@/components/ui/Button.vue';
@@ -50,7 +60,7 @@ import { useUserStore } from '@/stores/user';
 import { playSongInContext } from '@/utils/playback';
 import { isPlayableSong } from '@/utils/song';
 import { copyShareTarget, createSongShareTarget, isSongHashId } from '@/utils/share';
-import { iconChevronDown, iconList, iconPlay, iconShare } from '@/icons';
+import { iconChevronDown, iconClock, iconFlame, iconList, iconPlay, iconShare } from '@/icons';
 
 interface CommentPayload {
   hot?: Comment[];
@@ -67,7 +77,12 @@ const playlistStore = usePlaylistStore();
 const playerStore = usePlayerStore();
 const userStore = useUserStore();
 const id = route.params.id as string;
-const type = route.query.type as 'music' | 'playlist' | 'album';
+// SongDetail 只服务 song-detail 与 song-comments 两个单曲路由：query.type 省略、为空串或非法值时
+// 一律回退单曲 music（白名单校验），避免插件传入 ?type=foo 时落到专辑评论分支。
+const isCommentsRoute = route.name === 'song-comments';
+const queryType = Array.isArray(route.query.type) ? route.query.type[0] : route.query.type;
+const type: 'music' | 'playlist' | 'album' =
+  queryType === 'music' || queryType === 'playlist' || queryType === 'album' ? queryType : 'music';
 
 const detailSong = ref<Song | null>(null);
 const showPlaylistDialog = ref(false);
@@ -89,6 +104,15 @@ const songMixSongId = computed(() =>
   String(route.query.mixSongId ?? detailSong.value?.mixSongId ?? (isSongHashId(id) ? '' : id)),
 );
 
+// 指数接口只接受专辑歌曲 ID/MixSongID，不把权限接口的普通 audio_id 或 hash 当作歌曲身份。
+const songDataId = computed(() =>
+  readPositiveId(
+    route.query.albumAudioId,
+    detailSong.value?.albumAudioId,
+    route.query.mixSongId,
+    !detailSong.value && !isSongHashId(id) ? id : undefined,
+  ),
+);
 const isMusicType = computed(() => type === 'music');
 const resourceTitle = computed(() => songTitle.value || String(route.query.title ?? ''));
 // const resourceSubtitle = computed(() => {
@@ -111,17 +135,24 @@ const headerTypeLabel = computed(() => {
   }
 });
 
-const headerTitle = computed(() => resourceTitle.value || title.value);
+const headerTitle = computed(
+  () => resourceTitle.value || (isCommentsRoute ? '歌曲评论' : title.value),
+);
 const hasSongContent = computed(() => Boolean(songTitle.value.trim()));
 
 const commentTabValues = ['all', 'classify', 'hotword'] as const;
+const commentOrderValues: MusicCommentOrder[] = ['all', 'hot', 'new'];
+const commentCategoryValues = ['classify', 'hotword'] as const;
 const {
   state: { tab: mainTab, commentTab: activeCommentTab },
   select: selectTabs,
   isActive,
 } = useRouteTabs(
   {
-    tab: ['detail', 'comment'],
+    // useRouteTabs 以首项为默认值：song-comments 默认落在评论页签，显式 tab/mainTab 参数仍可覆盖。
+    tab: isCommentsRoute
+      ? (['comment', 'detail', 'data', 'interaction'] as const)
+      : (['detail', 'data', 'interaction', 'comment'] as const),
     commentTab: commentTabValues,
   },
   { tab: 'mainTab' },
@@ -129,10 +160,21 @@ const {
 const sliverHeaderRef = ref<{ currentHeight?: number } | null>(null);
 const { tabsTop, tabsMinHeight } = useStickyTabsLayout(sliverHeaderRef);
 
-const activeCommentTabIndex = computed({
-  get: () => commentTabValues.indexOf(activeCommentTab.value),
+const activeCommentOrder = ref<MusicCommentOrder>('all');
+const activeCommentOrderIndex = computed({
+  get: () =>
+    activeCommentTab.value === 'all' ? commentOrderValues.indexOf(activeCommentOrder.value) : -1,
   set: (value: number) => {
-    handleCommentTabChange(commentTabValues[value] ?? 'all');
+    const order = commentOrderValues[value];
+    if (order) void handleCommentOrderChange(order);
+  },
+});
+const activeCommentCategoryIndex = computed({
+  get: () =>
+    commentCategoryValues.indexOf(activeCommentTab.value as (typeof commentCategoryValues)[number]),
+  set: (value: number) => {
+    const tab = commentCategoryValues[value];
+    if (tab) void handleCommentTabChange(tab);
   },
 });
 
@@ -144,6 +186,9 @@ const hotComments = ref<Comment[]>([]);
 const comments = ref<Comment[]>([]);
 const page = ref(1);
 const hasMore = ref(true);
+let commentRequestGeneration = 0;
+let commentMetaRequested = false;
+let commentMetaGeneration = 0;
 
 const classifyList = ref<Array<{ id: number | string; name: string; count?: number }>>([]);
 const hotwordList = ref<Array<{ content: string; count?: number }>>([]);
@@ -160,6 +205,15 @@ const detailLoading = ref(isMusicType.value);
 const detailFailed = ref(false);
 let detailRequestGeneration = 0;
 const privilegeData = ref<Record<string, unknown> | null>(null);
+const songExtra = ref<Record<string, unknown> | null>(null);
+const songAchievements = ref<Array<{ name: string; publishDate: string }>>([]);
+const achievementsExpanded = ref(false);
+const achievementPreviewCount = 8;
+const visibleSongAchievements = computed(() =>
+  achievementsExpanded.value
+    ? songAchievements.value
+    : songAchievements.value.slice(0, achievementPreviewCount),
+);
 const rankingData = ref<Record<string, unknown> | null>(null);
 const rankingFilterData = ref<Record<string, unknown> | null>(null);
 const rankingFilterLoading = ref(false);
@@ -648,6 +702,8 @@ const resolveCommentCountFromHeaderStats = (): number | null => {
   return null;
 };
 
+const songDataCommentCount = computed(() => resolveCommentCountFromHeaderStats());
+
 const scrollChipRowToActive = (container: HTMLElement | null) => {
   if (!container) return;
   const activeChip = container.querySelector<HTMLElement>('.comment-chip.is-active');
@@ -734,6 +790,15 @@ const relateGoods = computed(() =>
 const qualityTags = computed(() => getSongQualityTags(relateGoods.value));
 
 const effectTags = computed(() => getSongEffectTags(relateGoods.value));
+
+const songTempo = computed(() => {
+  const description = songExtra.value?.bpm_desc;
+  if (typeof description === 'string' && description.trim()) return description.trim();
+  const value = songExtra.value?.bpm;
+  const bpm = typeof value === 'number' || typeof value === 'string' ? Number(value) : 0;
+  // 只展示接口的节奏描述或有效 BPM，不根据 bpm_type 猜测快慢。
+  return Number.isFinite(bpm) && bpm > 0 ? `${bpm} BPM` : '';
+});
 
 const rankingInfo = computed<Array<Record<string, unknown>>>(() => {
   const data = rankingData.value?.data as Record<string, unknown> | undefined;
@@ -830,6 +895,30 @@ const singerComments = computed(() => hotComments.value.filter((item) => item.is
 //   () => singerComments.value.length > 0 || popularComments.value.length > 0,
 // );
 
+const parseMusicCommentMeta = (data: unknown) => {
+  const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
+  const payload = (record.data as Record<string, unknown>) || record;
+  const classifyCandidate = payload.classify_list ?? [];
+  const hotwordCandidate = payload.hot_word_list ?? [];
+  return {
+    classifyList: Array.isArray(classifyCandidate)
+      ? classifyCandidate.map((item) => ({
+          id: (item as Record<string, unknown>).id as string | number,
+          name: String(
+            (item as Record<string, unknown>).name ?? (item as Record<string, unknown>).label ?? '',
+          ),
+          count: Number((item as Record<string, unknown>).cnt ?? 0) || 0,
+        }))
+      : [],
+    hotwordList: Array.isArray(hotwordCandidate)
+      ? hotwordCandidate.map((item) => ({
+          content: String((item as Record<string, unknown>).content ?? ''),
+          count: Number((item as Record<string, unknown>).count ?? 0) || 0,
+        }))
+      : [],
+  };
+};
+
 const buildPayload = async (data: unknown): Promise<CommentPayload> => {
   const record = data && typeof data === 'object' ? (data as Record<string, unknown>) : {};
   const payload = (record.data as Record<string, unknown>) || record;
@@ -847,8 +936,7 @@ const buildPayload = async (data: unknown): Promise<CommentPayload> => {
     (payload.star_comment as Record<string, unknown> | undefined)?.list ??
     [];
   const starList = Array.isArray(starCandidate) ? starCandidate : [];
-  const classifyCandidate = payload.classify_list ?? [];
-  const hotwordCandidate = payload.hot_word_list ?? [];
+  const meta = parseMusicCommentMeta(data);
 
   const hotMapped = await enrichCommentsWithYoungVip(
     hotList.map(mapCommentItem).map((item) => ({ ...item, isHot: true })),
@@ -862,44 +950,85 @@ const buildPayload = async (data: unknown): Promise<CommentPayload> => {
     hot: [...starMapped, ...hotMapped],
     list: listMapped,
     total: Number(payload.count ?? payload.total ?? record.count ?? record.total ?? 0) || 0,
-    classifyList: Array.isArray(classifyCandidate)
-      ? classifyCandidate.map((item) => ({
-          id: (item as Record<string, unknown>).id as string | number,
-          name: String((item as Record<string, unknown>).name ?? ''),
-          count: Number((item as Record<string, unknown>).cnt ?? 0) || 0,
-        }))
-      : [],
-    hotwordList: Array.isArray(hotwordCandidate)
-      ? hotwordCandidate.map((item) => ({
-          content: String((item as Record<string, unknown>).content ?? ''),
-          count: Number((item as Record<string, unknown>).count ?? 0) || 0,
-        }))
-      : [],
+    classifyList: meta.classifyList,
+    hotwordList: meta.hotwordList,
   };
 };
 
+// 新版主列表与排行接口不再返回分类/热词元数据，旧接口仅用于补齐这两个入口
+const fetchMusicCommentMeta = async () => {
+  if (commentMetaRequested) return;
+  const mixSongId = getValidMixSongId();
+  if (!mixSongId) return;
+  commentMetaRequested = true;
+  const generation = commentMetaGeneration;
+  try {
+    const res = await getMusicComments(mixSongId, 1, 1, {
+      showClassify: true,
+      showHotwordList: true,
+    });
+    if (generation !== commentMetaGeneration) return;
+    if (
+      !res ||
+      typeof res !== 'object' ||
+      !('status' in res) ||
+      (res as { status?: number }).status !== 1
+    ) {
+      commentMetaRequested = false;
+      return;
+    }
+    const meta = parseMusicCommentMeta(res);
+    if (meta.classifyList.length > 0) classifyList.value = meta.classifyList;
+    if (meta.hotwordList.length > 0) hotwordList.value = meta.hotwordList;
+    if (!selectedClassify.value && classifyList.value.length > 0) {
+      selectedClassify.value = classifyList.value[0].id;
+    }
+    if (!selectedHotword.value && hotwordList.value.length > 0) {
+      selectedHotword.value = hotwordList.value[0].content;
+    }
+    if (activeCommentTab.value === 'classify' && classifyComments.value.length === 0) {
+      void fetchClassifyComments(true);
+    }
+    if (activeCommentTab.value === 'hotword' && hotwordComments.value.length === 0) {
+      void fetchHotwordComments(true);
+    }
+  } catch {
+    if (generation === commentMetaGeneration) commentMetaRequested = false;
+  }
+};
+
 const fetchMusicComments = async (reset = false) => {
-  if (isLoadingComments.value) return;
+  if (!reset && isLoadingComments.value) return;
   if (reset) {
+    commentRequestGeneration += 1;
     page.value = 1;
     comments.value = [];
     hotComments.value = [];
-    classifyList.value = [];
-    hotwordList.value = [];
     total.value = 0;
     hasMore.value = true;
   }
+  const requestGeneration = commentRequestGeneration;
+  const isCurrent = () => requestGeneration === commentRequestGeneration;
   const mixSongId = getValidMixSongId();
   if (!mixSongId) {
+    if (isCurrent()) isLoadingComments.value = false;
     hasMore.value = false;
     return;
   }
   isLoadingComments.value = true;
   try {
-    const res = await getMusicComments(mixSongId, page.value, 30, {
-      showClassify: reset,
-      showHotwordList: reset,
-    });
+    const hash = songHash.value;
+    const order = activeCommentOrder.value;
+    const res = await (order === 'hot'
+      ? getMusicTopLikedComments(mixSongId, hash, page.value, 30)
+      : order === 'new'
+        ? getMusicNewestComments(mixSongId, hash, page.value, 30)
+        : getMusicMainComments(mixSongId, page.value, 30, {
+            hash,
+            showClassify: reset,
+            showHotwordList: reset,
+          }));
+    if (!isCurrent()) return;
     if (
       res &&
       typeof res === 'object' &&
@@ -907,15 +1036,19 @@ const fetchMusicComments = async (reset = false) => {
       (res as { status?: number }).status === 1
     ) {
       const payload = await buildPayload(res);
+      if (!isCurrent()) return;
       if (reset) {
         hotComments.value = payload.hot ?? [];
-        classifyList.value = payload.classifyList;
-        hotwordList.value = payload.hotwordList;
+        if (payload.classifyList.length > 0) classifyList.value = payload.classifyList;
+        if (payload.hotwordList.length > 0) hotwordList.value = payload.hotwordList;
         if (!selectedClassify.value && classifyList.value.length > 0) {
           selectedClassify.value = classifyList.value[0].id;
         }
         if (!selectedHotword.value && hotwordList.value.length > 0) {
           selectedHotword.value = hotwordList.value[0].content;
+        }
+        if (order === 'all' && classifyList.value.length === 0) {
+          void fetchMusicCommentMeta();
         }
       }
       comments.value = reset
@@ -931,9 +1064,10 @@ const fetchMusicComments = async (reset = false) => {
       if (hasMore.value) page.value += 1;
     }
   } catch {
+    if (!isCurrent()) return;
     toastStore.loadFailed('评论');
   } finally {
-    isLoadingComments.value = false;
+    if (isCurrent()) isLoadingComments.value = false;
   }
 };
 
@@ -1125,6 +1259,20 @@ const fetchComments = async (reset = false) => {
 
 const loadActiveCommentTab = () => {
   if (!isActive.value) return;
+  if (
+    activeCommentTab.value === 'classify' &&
+    classifyList.value.length === 0 &&
+    !commentMetaRequested
+  ) {
+    void fetchMusicCommentMeta();
+  }
+  if (
+    activeCommentTab.value === 'hotword' &&
+    hotwordList.value.length === 0 &&
+    !commentMetaRequested
+  ) {
+    void fetchMusicCommentMeta();
+  }
   if (activeCommentTab.value === 'classify' && classifyComments.value.length === 0) {
     void fetchClassifyComments(true);
   }
@@ -1139,6 +1287,17 @@ const handleCommentTabChange = async (value: string | number) => {
   window.scrollTo({ top: 0, behavior: 'smooth' });
   // 延迟检查，等待 DOM 更新完成。
   setTimeout(() => triggerLoadMore(), 100);
+};
+
+// 评论顺序：全部评论 / 热度 / 时间，三者并列，切换后重置分页重新加载
+const handleCommentOrderChange = async (order: MusicCommentOrder) => {
+  if (activeCommentTab.value === 'all' && activeCommentOrder.value === order) return;
+  const orderChanged = activeCommentOrder.value !== order;
+  if (orderChanged) activeCommentOrder.value = order;
+  if (activeCommentTab.value !== 'all') {
+    await selectTabs({ commentTab: 'all' });
+  }
+  if (orderChanged || comments.value.length === 0) void fetchComments(true);
 };
 
 const fetchHeaderStats = async () => {
@@ -1185,6 +1344,8 @@ const hasDetailContent = computed(
     !!(
       qualityTags.value.length ||
       effectTags.value.length ||
+      songTempo.value ||
+      songAchievements.value.length ||
       rankingInfo.value.length ||
       rankingSummary.value
     ),
@@ -1215,19 +1376,6 @@ const fetchDetailData = async () => {
           } else {
             privilegeData.value = item;
             detailSong.value = song;
-            if (needsSongMetadata(song)) {
-              // hash 详情可能只有合并的歌手名；按专辑歌曲 ID 取完整作者列表，避免按名字猜 ID。
-              const [completed] = await completeSongMetadata(
-                [{ ...song, artists: [], singers: [] }],
-                isCurrent,
-              );
-              if (!isCurrent()) return;
-              detailSong.value = {
-                ...completed,
-                artists: completed.artists?.length ? completed.artists : song.artists,
-                singers: completed.singers?.length ? completed.singers : song.singers,
-              };
-            }
           }
         }
       } catch {
@@ -1236,11 +1384,21 @@ const fetchDetailData = async () => {
       }
     }
     const mixSongId = getValidMixSongId();
-    if (mixSongId) {
-      rankingFilterLoading.value = true;
-      const [rankingResult, rankingFilterResult] = await Promise.allSettled([
-        getSongRanking(mixSongId),
-        getSongRankingFilter(mixSongId),
+    // 普通 audio_id 不能关联聚合信息；仅使用专辑歌曲 ID、MixSongID 或纯数字详情路由。
+    const metadataId = readPositiveId(
+      route.query.albumAudioId,
+      detailSong.value?.albumAudioId,
+      route.query.mixSongId,
+      !detailSong.value && !isSongHashId(id) ? id : undefined,
+    );
+    if (mixSongId || metadataId) {
+      rankingFilterLoading.value = !!mixSongId;
+      const [rankingResult, rankingFilterResult, metadataResult] = await Promise.allSettled([
+        mixSongId ? getSongRanking(mixSongId) : Promise.resolve(null),
+        mixSongId ? getSongRankingFilter(mixSongId) : Promise.resolve(null),
+        metadataId
+          ? getSongMetadata([metadataId], 'album_info,base,authors.base,extra,ips_full')
+          : Promise.resolve(null),
       ]);
       if (!isCurrent()) return;
       const rankingRes =
@@ -1254,7 +1412,56 @@ const fetchDetailData = async () => {
         rankingFilterData.value = rankingFilterRes;
         rankingFilterLoaded.value = true;
       }
-      if (!rankingRes || !rankingFilterRes) detailFailed.value = true;
+      if (mixSongId && (!rankingRes || !rankingFilterRes)) detailFailed.value = true;
+      if (metadataId) {
+        const metadataRes =
+          metadataResult.status === 'fulfilled' ? readDetailResponse(metadataResult.value) : null;
+        if (!metadataRes) {
+          detailFailed.value = true;
+        } else {
+          // 按 ID 匹配而非读取首项，空响应或其他版本不能覆盖已有内容。
+          const record = readArray(metadataRes.data)
+            .map(toPlainRecord)
+            .find(
+              (item) =>
+                item &&
+                Number(item.__status ?? 1) === 1 &&
+                readPositiveId(readRecord(item, 'base')?.album_audio_id) === metadataId,
+            );
+          if (record) {
+            songExtra.value = readRecord(record, 'extra');
+            const seen = new Set<string>();
+            // ips_full 同时包含荣誉、影视关联和标签，保留原文及顺序，不猜测分类。
+            songAchievements.value = readArray(record.ips_full).flatMap((value) => {
+              const item = toPlainRecord(value);
+              const name = typeof item?.name === 'string' ? item.name.trim() : '';
+              if (!name) return [];
+              const date = typeof item?.publish_date === 'string' ? item.publish_date.trim() : '';
+              // 上游用 0000-00-00、0001-01-01 表示无日期，不作为真实成就日期展示。
+              const publishDate = /^[1-9]\d{3}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/.test(date)
+                ? date
+                : '';
+              const key = JSON.stringify([name, publishDate]);
+              if (seen.has(key)) return [];
+              seen.add(key);
+              return [{ name, publishDate }];
+            });
+            const song = detailSong.value;
+            if (song && needsSongMetadata(song)) {
+              // hash 详情可能只有合并的歌手名；复用本次响应获取完整作者，避免重复请求。
+              const [completed] = applyMissingSongMetadata(
+                [{ ...song, artists: [], singers: [] }],
+                { data: [record] },
+              );
+              detailSong.value = {
+                ...completed,
+                artists: completed.artists?.length ? completed.artists : song.artists,
+                singers: completed.singers?.length ? completed.singers : song.singers,
+              };
+            }
+          }
+        }
+      }
     } else if (!hash) {
       detailFailed.value = true;
     }
@@ -1319,6 +1526,8 @@ onMounted(async () => {
 
 onBeforeUnmount(() => {
   detailRequestGeneration++;
+  commentRequestGeneration++;
+  commentMetaGeneration++;
   commentLoadMoreObserver?.disconnect();
   commentLoadMoreObserver = null;
 });
@@ -1346,18 +1555,18 @@ watch(total, (value) => {
   >
     <div class="comment-page bg-bg-main min-h-full">
       <DetailPageSkeleton
-        v-if="isMusicType && detailLoading && !hasSongContent"
+        v-if="isMusicType && detailLoading && !hasSongContent && !isCommentsRoute"
         typeLabel="SONG"
         :expandedHeight="196"
         :showList="false"
       />
       <DetailPageError
-        v-else-if="isMusicType && !hasSongContent"
+        v-else-if="isMusicType && !hasSongContent && !isCommentsRoute"
         resource-name="歌曲"
         @retry="fetchDetailData"
       />
       <SliverHeader
-        v-if="!isMusicType || hasSongContent"
+        v-if="isCommentsRoute || !isMusicType || hasSongContent"
         ref="sliverHeaderRef"
         :typeLabel="headerTypeLabel"
         :title="headerTitle"
@@ -1449,14 +1658,14 @@ watch(total, (value) => {
       </SliverHeader>
 
       <div
-        v-if="!isMusicType || hasSongContent"
+        v-if="isCommentsRoute || !isMusicType || hasSongContent"
         class="comment-content-wrap comment-content-wrap--music"
       >
         <template v-if="isMusicType">
           <Tabs
             :model-value="mainTab"
             :style="{ minHeight: tabsMinHeight }"
-            @update:model-value="mainTab = $event as 'detail' | 'comment'"
+            @update:model-value="mainTab = $event as 'detail' | 'data' | 'interaction' | 'comment'"
           >
             <PageStickyHeader
               class="comment-main-tabs sticky z-120 bg-bg-main"
@@ -1468,6 +1677,8 @@ watch(total, (value) => {
                 @dblclick="onTabDoubleClick"
               >
                 <TabsTrigger value="detail" class="comment-main-tab-trigger">详情</TabsTrigger>
+                <TabsTrigger value="data" class="comment-main-tab-trigger">数据</TabsTrigger>
+                <TabsTrigger value="interaction" class="comment-main-tab-trigger">互动</TabsTrigger>
                 <TabsTrigger value="comment" class="comment-main-tab-trigger">评论</TabsTrigger>
               </TabsList>
             </PageStickyHeader>
@@ -1500,6 +1711,41 @@ watch(total, (value) => {
                       tag
                     }}</Tag>
                   </div>
+                </div>
+                <div v-if="songTempo" class="detail-block">
+                  <div class="detail-title">歌曲节奏</div>
+                  <div class="detail-tags">
+                    <Tag tone="accent" size="sm">{{ songTempo }}</Tag>
+                  </div>
+                </div>
+                <div v-if="songAchievements.length" class="detail-block">
+                  <div class="detail-title">歌曲成就</div>
+                  <div id="song-achievements" class="song-achievement-list">
+                    <div
+                      v-for="achievement in visibleSongAchievements"
+                      :key="JSON.stringify([achievement.name, achievement.publishDate])"
+                      class="song-achievement-item"
+                      :title="achievement.publishDate || undefined"
+                    >
+                      <span class="song-achievement-name">{{ achievement.name }}</span>
+                    </div>
+                  </div>
+                  <Button
+                    v-if="songAchievements.length > achievementPreviewCount"
+                    variant="unstyled"
+                    size="none"
+                    type="button"
+                    class="song-achievement-more"
+                    :aria-expanded="achievementsExpanded"
+                    aria-controls="song-achievements"
+                    @click="achievementsExpanded = !achievementsExpanded"
+                  >
+                    {{
+                      achievementsExpanded
+                        ? '收起成就'
+                        : `展开全部 ${songAchievements.length} 项成就`
+                    }}
+                  </Button>
                 </div>
                 <div v-if="rankingSummary || rankingInfo.length" class="detail-block">
                   <div class="detail-title">榜单成就</div>
@@ -1601,13 +1847,45 @@ watch(total, (value) => {
               </p>
             </TabsContent>
 
+            <TabsContent value="data" force-mount v-show="mainTab === 'data'">
+              <SongDataPanel
+                :song-id="songDataId"
+                :enabled="isActive && mainTab === 'data'"
+                :comment-count="songDataCommentCount"
+              />
+            </TabsContent>
+
+            <TabsContent value="interaction" force-mount v-show="mainTab === 'interaction'">
+              <SongInteractionPanel
+                :song-id="songDataId"
+                :singer-id="songArtistIdFromQuery"
+                :enabled="isActive && mainTab === 'interaction'"
+                :artist="songArtist"
+              />
+            </TabsContent>
+
             <TabsContent value="comment">
               <div class="comment-tabs-shell">
                 <div class="comment-sub-tabs">
                   <CustomTabBar
-                    v-model="activeCommentTabIndex"
-                    class="comment-sub-tabbar"
-                    :tabs="['全部评论', '分类评论', '热词评论']"
+                    v-model="activeCommentOrderIndex"
+                    class="comment-sub-tabbar comment-order-tabbar"
+                    :tabs="['全部评论', '热度', '时间']"
+                    ariaLabel="评论顺序"
+                  >
+                    <template #tab="{ label, index }">
+                      <span class="comment-order-tab-label">
+                        <Icon v-if="index === 1" :icon="iconFlame" width="13" height="13" />
+                        <Icon v-else-if="index === 2" :icon="iconClock" width="13" height="13" />
+                        {{ label }}
+                      </span>
+                    </template>
+                  </CustomTabBar>
+                  <CustomTabBar
+                    v-model="activeCommentCategoryIndex"
+                    class="comment-sub-tabbar comment-category-tabbar"
+                    :tabs="['分类评论', '热词评论']"
+                    ariaLabel="评论分类"
                   />
                 </div>
 
@@ -1764,7 +2042,7 @@ watch(total, (value) => {
           </div>
           <CommentComposer
             class="comment-composer-bottom"
-            :resource="{ type: type ?? 'music', id: String(id), name: resourceTitle }"
+            :resource="{ type, id: String(id), name: resourceTitle }"
             @sent="fetchComments(true)"
           />
         </template>
@@ -1886,11 +2164,34 @@ watch(total, (value) => {
 .comment-sub-tabs {
   margin: 8px 0 16px;
   width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
 }
 
 .comment-sub-tabbar {
-  width: 100%;
+  width: auto;
   max-width: none;
+}
+
+.comment-order-tabbar {
+  width: min(310px, 100%);
+}
+
+.comment-category-tabbar {
+  width: 190px;
+}
+
+.comment-order-tab-label {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .comment-list-wrap {
@@ -2048,6 +2349,37 @@ watch(total, (value) => {
   font-size: 12px;
   color: var(--color-text-secondary);
   margin-bottom: 12px;
+}
+
+.song-achievement-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 260px), 1fr));
+  /* 卡片按自身内容取高，避免有日期的条目拉伸同一行的其他卡片。 */
+  align-items: start;
+  gap: 8px;
+}
+
+.song-achievement-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  padding: 12px 14px;
+  border-radius: var(--radius-card);
+  background: color-mix(in srgb, var(--color-text-main) 4%, transparent);
+  font-size: 12px;
+}
+
+.song-achievement-name {
+  color: var(--color-text-main);
+  overflow-wrap: anywhere;
+}
+
+.song-achievement-more {
+  margin-top: 12px;
+  color: var(--color-primary-text);
+  font-size: 12px;
+  cursor: pointer;
 }
 
 .ranking-list {

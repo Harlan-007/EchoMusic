@@ -19,6 +19,11 @@ const script = transformSync(compileScript(descriptor, { id: 'fm-lifecycle' }).c
   loader: 'ts',
   format: 'cjs',
 }).code;
+// 页面的 FM 主视觉逻辑抽到了共享 composable，与页面脚本共用同一张依赖桩表求值。
+const heroScript = transformSync(read('../src/renderer/composables/usePersonalFmHero.ts'), {
+  loader: 'ts',
+  format: 'cjs',
+}).code;
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((a, b) => {
@@ -270,6 +275,16 @@ function pageFixture(t, loggedIn = true) {
     getPersonalFmPreviewTrack: () =>
       playlist.personalFmBuffer[0] ?? playlist.playbackQueues[0]?.songs[0] ?? null,
     getPersonalFmDisplayTracks: () => playlist.personalFmBuffer,
+    getQueueById: (queueId) =>
+      playlist.playbackQueues.find((queue) => queue.id === queueId) ?? null,
+    activatePersonalFmTrack: (track) => {
+      const queue =
+        playlist.playbackQueues.find((item) => item.id === constants.PERSONAL_FM_QUEUE_ID) ?? null;
+      if (queue && !queue.songs.some((item) => String(item.id) === String(track.id))) {
+        queue.songs = [...queue.songs, track];
+      }
+      return queue?.songs.slice() ?? [];
+    },
     resetPersonalFmPreview: (...args) => {
       calls.push(['reset', ...args]);
       return reset(...args);
@@ -284,6 +299,8 @@ function pageFixture(t, loggedIn = true) {
     currentSourceQueueId: constants.PERSONAL_FM_QUEUE_ID,
     currentTrackId: 'current',
     isPlaying: false,
+    lastError: null,
+    playbackIsLoading: false,
     playPersonalFmTrack: async (track) => {
       plays.push(['play', track]);
       player.playbackRequestSeq++;
@@ -326,19 +343,27 @@ function pageFixture(t, loggedIn = true) {
     '@/components/ui/tooltip': { vTooltip: {} },
     '@/icons': {},
   };
-  const mod = { exports: {} };
-  new Function('require', 'module', 'exports', 'ResizeObserver', script)(
-    (name) => {
-      if (name.endsWith('.vue')) return {};
-      assert.ok(name in deps, name);
-      return deps[name];
-    },
-    mod,
-    mod.exports,
-    Observer,
-  );
+  const requireDep = (name) => {
+    if (name.endsWith('.vue')) return {};
+    assert.ok(name in deps, name);
+    return deps[name];
+  };
+  const evaluate = (code) => {
+    const mod = { exports: {} };
+    new Function('require', 'module', 'exports', 'ResizeObserver', code)(
+      requireDep,
+      mod,
+      mod.exports,
+      Observer,
+    );
+    return mod.exports;
+  };
+  deps['@/composables/usePersonalFmHero'] = evaluate(heroScript);
+  const page = evaluate(script);
   const scope = vue.effectScope();
-  const view = scope.run(() => mod.exports.default.setup({}, { expose() {} }));
+  const setupResult = scope.run(() => page.default.setup({}, { expose() {} }));
+  // 页面只解构了模板用到的绑定，其余状态与操作通过 hero 对象读取。
+  const view = { ...setupResult.hero, ...setupResult };
   let stopped = false;
   const stop = () => {
     if (stopped) return;
@@ -349,6 +374,7 @@ function pageFixture(t, loggedIn = true) {
   t.after(stop);
   return {
     view,
+    hero: deps['@/composables/usePersonalFmHero'],
     user,
     player,
     playlist,
@@ -528,6 +554,94 @@ test('round14: vinyl observer binds after a late element and ignores stopped cal
   f.stop();
   assert.deepEqual(f.observers[1].nodes, []);
 });
+test('round14: vinyl observer evaluates later discs against expanded sidebar width', async (t) => {
+  const f = pageFixture(t);
+  f.user.isLoggedIn = false;
+  f.mount();
+  const originalWindow = globalThis.window;
+  const testWindow = Object.assign({}, originalWindow ?? {}, { innerWidth: 880 });
+  globalThis.window = testWindow;
+  t.after(() => {
+    globalThis.window = originalWindow;
+  });
+  let renderedSidebarWidth = 80;
+  const sidebar = { getBoundingClientRect: () => ({ width: renderedSidebarWidth }) };
+  const layout = {
+    querySelector: (selector) => (selector === '.sidebar-wrapper' ? sidebar : null),
+  };
+  const element = vue.markRaw({
+    clientWidth: 752,
+    closest: (selector) => (selector === '.main-layout' ? layout : null),
+  });
+  f.view.personalFmVinylsRef.value = element;
+  await flush();
+  // 880px 收缩态能放下 3 张，但展开侧栏后会掉回 2 张，提前按展开宽度钳制。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 1);
+  testWindow.innerWidth = 800;
+  element.clientWidth = 672;
+  f.observers[f.observers.length - 1].fire();
+  // 更窄但侧栏保持收缩时仍保留第 1 张侧边唱片。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 1);
+  testWindow.innerWidth = 1022;
+  renderedSidebarWidth = 230;
+  element.clientWidth = 744;
+  f.observers[f.observers.length - 1].fire();
+  // 展开侧栏也放得下时才恢复 2 张侧边（共 3 张唱片）。
+  assert.equal(f.view.personalFmVisibleSideCount.value, 2);
+  f.stop();
+});
+
+test('round14: FM page follows accepted next intent and rolls back on failure', async (t) => {
+  const f = pageFixture(t);
+  const current = song('current');
+  const next = song('next');
+  const third = song('third');
+  const fourth = song('fourth');
+  f.pending(false);
+  f.playlist.playbackQueues[0].songs = [current];
+  f.playlist.playbackQueues[0].currentTrackId = 'current';
+  f.playlist.personalFmBuffer = [next, third, fourth];
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'current');
+  assert.deepEqual(
+    f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
+    ['current', 'next', 'third', 'fourth'],
+  );
+
+  // 下一首请求被播放器接受后，队列提交前页面就立即响应，唱片顺序同步前移。
+  f.player.lastError = null;
+  f.player.currentTrackId = 'next';
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'next');
+  assert.deepEqual(
+    f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
+    ['next', 'third', 'fourth', 'current'],
+  );
+
+  // 起播失败时撤销切歌意图，回退到队列已提交的当前曲目。
+  f.player.lastError = 'playback-failed';
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'current');
+  assert.deepEqual(
+    f.view.personalFmDiscs.value.map((disc) => disc.track?.id),
+    ['current', 'next', 'third', 'fourth'],
+  );
+});
+
+test('round14: clicking a side track while session reset is pending plays the clicked track', async (t) => {
+  const f = pageFixture(t);
+  f.pending(true);
+  f.playlist.personalFmBuffer = [song('current'), song('b')];
+  await f.view.handleSelectPersonalFmTrack(song('b'));
+  const start = f.calls.find(([kind]) => kind === 'start');
+  assert.ok(start);
+  assert.equal(start[1].retainBuffer, true);
+  assert.equal(start[1].recreate, true);
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0][0], 'play');
+  assert.equal(f.plays[0][1].id, 'b');
+  assert.equal(f.view.personalFmLoading.value, false);
+});
 
 test('round14: cancelled FM start cannot activate a queue or reuse its flight', async (t) => {
   const old = deferred(),
@@ -602,4 +716,191 @@ test('shared FM tabs preserve login/busy guards and request the selected mode/po
   f.view.selectSongPoolTab(1);
   f.view.selectFmModeTab(9);
   assert.equal(f.calls.length, 2);
+});
+
+// ---- 共享 FM 主视觉 composable：离场批次、回正角度、点击兜底、旋转状态机与 KeepAlive 守卫 ----
+const discKey = (f, id) => f.view.personalFmDiscs.value.find((disc) => disc.track?.id === id)?.key;
+const installFrames = (t) => {
+  const frames = new Map();
+  let seq = 0;
+  const original = {
+    raf: globalThis.requestAnimationFrame,
+    caf: globalThis.cancelAnimationFrame,
+  };
+  globalThis.requestAnimationFrame = (fn) => {
+    frames.set(++seq, fn);
+    return seq;
+  };
+  globalThis.cancelAnimationFrame = (id) => frames.delete(id);
+  t.after(() => {
+    globalThis.requestAnimationFrame = original.raf;
+    globalThis.cancelAnimationFrame = original.caf;
+  });
+  return {
+    get size() {
+      return frames.size;
+    },
+    run() {
+      const batch = [...frames.values()];
+      frames.clear();
+      batch.forEach((fn) => fn());
+    },
+  };
+};
+const installVisibleDocument = (t) => {
+  const original = globalThis.document;
+  globalThis.document = { visibilityState: 'visible' };
+  t.after(() => {
+    globalThis.document = original;
+  });
+};
+
+test('FM hero leave batch is decided by data instead of unmount order', (t) => {
+  const { hero } = pageFixture(t);
+  const discs = (...keys) => keys.map((key, index) => ({ key, current: index === 0 }));
+  // 切歌：旧当前位被挤出 → 同批全部向左滚向销毁点。
+  assert.deepEqual(hero.resolveReelLeave(discs('a', 'b', 'c'), discs('b', 'c', 'd')), {
+    leaving: ['a'],
+    direction: 'destroy',
+  });
+  // 换模式整批换歌：当前位与侧边位一起离场，方向统一。
+  assert.deepEqual(hero.resolveReelLeave(discs('a', 'b'), discs('x', 'y')), {
+    leaving: ['a', 'b'],
+    direction: 'destroy',
+  });
+  // 宽度收缩：只有末尾侧边位离场 → 向右滚出。
+  assert.deepEqual(hero.resolveReelLeave(discs('a', 'b', 'c'), discs('a', 'b')), {
+    leaving: ['c'],
+    direction: 'out',
+  });
+  assert.deepEqual(hero.resolveReelLeave(discs('a', 'b'), discs('b', 'a')).leaving, []);
+});
+
+test('FM hero spin return reads the frozen angle and takes the shortest path back', (t) => {
+  const { hero } = pageFixture(t);
+  const matrix = (deg) => {
+    const rad = (deg * Math.PI) / 180;
+    return `matrix(${Math.cos(rad)}, ${Math.sin(rad)}, ${-Math.sin(rad)}, ${Math.cos(rad)}, 0, 0)`;
+  };
+  const angle = (deg) => hero.resolveSpinReturnAngles(matrix(deg));
+  assert.equal(hero.resolveSpinReturnAngles('none'), null);
+  assert.equal(hero.resolveSpinReturnAngles(''), null);
+  assert.equal(angle(0.2), null);
+  assert.ok(Math.abs(angle(60)[0] - 60) < 1e-6);
+  assert.equal(angle(60)[1], 0);
+  assert.ok(Math.abs(angle(300)[0] + 60) < 1e-6);
+  const m3d = 'matrix3d(0.5, 0.8660254, 0, 0, -0.8660254, 0.5, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1)';
+  assert.ok(Math.abs(hero.resolveSpinReturnAngles(m3d)[0] - 60) < 1e-4);
+});
+
+test('FM hero click on a disc missing from queue and buffer activates it before playing', async (t) => {
+  const f = pageFixture(t);
+  f.pending(false);
+  f.playlist.personalFmBuffer = [];
+  const orphan = song('orphan');
+  await f.view.handleSelectPersonalFmTrack(orphan);
+  assert.ok(f.playlist.playbackQueues[0].songs.some((item) => item.id === 'orphan'));
+  assert.equal(f.plays.length, 1);
+  assert.equal(f.plays[0][1].id, 'orphan');
+  // 已在 buffer 里的曲目不重复补进队列。
+  f.playlist.personalFmBuffer = [song('buffered')];
+  await f.view.handleSelectPersonalFmTrack(song('buffered'));
+  assert.equal(
+    f.playlist.playbackQueues[0].songs.some((item) => item.id === 'buffered'),
+    false,
+  );
+});
+
+test('FM hero keeps the old disc spinning through the reel motion and hands over after settle', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  installVisibleDocument(t);
+  const f = pageFixture(t);
+  f.pending(false);
+  f.playlist.personalFmBuffer = [song('next'), song('third')];
+  f.player.isPlaying = true;
+  f.mount();
+  await flush();
+  const currentKey = discKey(f, 'current');
+  assert.equal(f.view.personalFmSpinKey.value, currentKey);
+
+  // 切歌意图被接受、队列尚未提交：旧唱片继续转着换位。
+  f.player.playbackIsLoading = true;
+  f.player.currentTrackId = 'next';
+  await flush();
+  assert.equal(f.view.personalFmCurrentDisc.value.id, 'next');
+  assert.equal(f.view.personalFmSpinKey.value, currentKey);
+
+  // 起播提交后仍要等补位动画结束才交给新唱片。
+  f.playlist.playbackQueues[0].songs = [song('current'), song('next')];
+  f.playlist.playbackQueues[0].currentTrackId = 'next';
+  f.player.playbackIsLoading = false;
+  await flush();
+  assert.equal(f.view.personalFmSpinKey.value, currentKey);
+  t.mock.timers.tick(511);
+  assert.equal(f.view.personalFmSpinKey.value, currentKey);
+  t.mock.timers.tick(1);
+  assert.equal(f.view.personalFmSpinKey.value, discKey(f, 'next'));
+
+  // 同一首内暂停立即停转。
+  f.player.isPlaying = false;
+  await flush();
+  assert.equal(f.view.personalFmSpinKey.value, null);
+});
+
+test('FM hero cached by KeepAlive skips deferred spin and syncs playback state on return', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  installVisibleDocument(t);
+  const f = pageFixture(t);
+  f.pending(false);
+  f.playlist.personalFmBuffer = [song('next')];
+  f.player.isPlaying = true;
+  f.mount();
+  await flush();
+  f.deactivate();
+  // 隐藏期间切歌：没有补位动画可看，不再挂起旋转结算定时器。
+  f.player.currentTrackId = 'next';
+  f.playlist.playbackQueues[0].songs = [song('current'), song('next')];
+  f.playlist.playbackQueues[0].currentTrackId = 'next';
+  await flush();
+  assert.equal(f.view.personalFmSpinKey.value, discKey(f, 'next'));
+  f.player.isPlaying = false;
+  await flush();
+  f.activate();
+  assert.equal(f.view.personalFmSpinKey.value, null);
+  f.player.isPlaying = true;
+  await flush();
+  assert.equal(f.view.personalFmSpinKey.value, discKey(f, 'next'));
+});
+
+test('FM hero reschedules the reel enable frames when reactivated before they fire', async (t) => {
+  const frames = installFrames(t);
+  const f = pageFixture(t);
+  f.pending(false);
+  f.mount();
+  await flush();
+  assert.equal(f.view.fmReelAnimated.value, false);
+  assert.equal(frames.size, 1);
+  // 两帧启用调度尚未完成就被 KeepAlive 缓存：调度被取消。
+  f.deactivate();
+  assert.equal(frames.size, 0);
+  // 回到页面必须重新调度，否则轮转动画永远不会启用。
+  f.activate();
+  assert.equal(frames.size, 1);
+  frames.run();
+  assert.equal(f.view.fmReelAnimated.value, false);
+  frames.run();
+  assert.equal(f.view.fmReelAnimated.value, true);
+});
+
+test('FM hero leave hook skips animation while cached', async (t) => {
+  const f = pageFixture(t);
+  f.mount();
+  await flush();
+  let animated = 0;
+  const node = { classList: { contains: () => false }, style: {}, animate: () => animated++ };
+  f.deactivate();
+  let done = 0;
+  f.view.onReelLeave(node, () => done++);
+  assert.equal(done, 1);
+  assert.equal(animated, 0);
 });

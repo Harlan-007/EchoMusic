@@ -15,7 +15,7 @@ impl Task for SetSpeedTask {
     fn compute(&mut self) -> napi::Result<Self::Output> {
         ensure_finite_parameter(self.speed, "playback speed")?;
         let speed = tempo::normalize_speed(self.speed);
-        call_core_command("set-speed", move |runtime| {
+        super::seek::apply_with_tempo_sync("set-speed", move |runtime| {
             if (runtime.dsp_settings.speed - speed).abs() < f32::EPSILON {
                 return Ok(());
             }
@@ -88,9 +88,21 @@ pub(crate) fn sync_current_session_dsp_settings(runtime: &PlayerRuntime) {
     if let Some(session) = runtime.session.as_ref() {
         // Output-time gain markers own the overlap reference. Synchronizing EQ or
         // graph settings must not replace it with the track's final gain.
-        session
-            .shared
-            .update_dsp_settings_preserving_normalization(&runtime.dsp_settings);
+        if session.shared.lanes.get().is_some() {
+            session
+                .shared
+                .update_dsp_settings_preserving_normalization(&runtime.dsp_settings);
+            for group in session.shared.all_lane_auxiliaries() {
+                for lane in group.iter() {
+                    lane.shared
+                        .update_dsp_settings_preserving_normalization(&runtime.dsp_settings);
+                }
+            }
+        } else {
+            session
+                .shared
+                .update_dsp_settings_preserving_normalization(&runtime.dsp_settings);
+        }
     }
 }
 
@@ -203,7 +215,29 @@ impl Task for SetAudioEffectTask {
             &candidate,
         );
         let provider_process_sample_rate = candidate.provider_process_sample_rate;
+        // Validate all instances at the rate negotiated by the primary before
+        // publishing any part of the preset. Each worker owns its fallback.
+        let mut secondary_graphs = Vec::new();
+        if let Some(main) = &session_shared {
+            let mut index = 0usize;
+            for group in main.all_lane_auxiliaries() {
+                for _ in group.iter() {
+                    secondary_graphs.push(
+                        audio_graph::AudioFilterGraph::new(mix_format, &candidate).map_err(
+                            |e| {
+                                napi::Error::from_reason(format!(
+                                    "audio lane {} DSP initialization failed: {e}",
+                                    index + 1
+                                ))
+                            },
+                        )?,
+                    );
+                    index += 1;
+                }
+            }
+        }
         let mut prepared_graph = Some(prepared_graph);
+        let mut remaining_graphs = secondary_graphs.into_iter();
 
         call_core_command("commit-audio-effect", move |runtime| {
             if runtime.spatial_request_seq != request_seq {
@@ -239,6 +273,18 @@ impl Task for SetAudioEffectTask {
                 // Keep the validated candidate until the filter worker knows whether the running
                 // Provider accepted configure(). If opaque in-place configuration fails, the
                 // candidate becomes the transactional fallback instead of killing playback.
+                for group in shared.all_lane_auxiliaries() {
+                    for lane in group.iter() {
+                        let Some(graph) = remaining_graphs.next() else {
+                            break;
+                        };
+                        lane.shared.stage_audio_effect_graph(
+                            &runtime.dsp_settings,
+                            graph,
+                            can_reconfigure_provider_in_place,
+                        );
+                    }
+                }
                 shared.stage_audio_effect_graph(
                     &runtime.dsp_settings,
                     prepared_graph
@@ -397,6 +443,12 @@ impl Task for SetNormalizationGainTask {
             runtime.dsp_settings.normalization_gain_db = gain_db;
             if let Some(session) = runtime.session.as_ref() {
                 session.shared.set_normalization_gain_db(gain_db);
+                // 显式响度命令仍更新各分轨；普通 EQ/音效同步不得覆盖各组的曲目增益。
+                for group in session.shared.all_lane_auxiliaries() {
+                    for lane in group.iter() {
+                        lane.shared.set_normalization_gain_db(gain_db);
+                    }
+                }
             }
             sync_current_session_dsp_settings(runtime);
             update_runtime_audio_graph(runtime);
@@ -417,6 +469,80 @@ pub fn set_normalization_gain(gain_db: f64) -> AsyncTask<SetNormalizationGainTas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equalizer_preserves_each_lane_gain_but_explicit_normalization_still_updates_all() {
+        let _lock = crate::TEST_RUNTIME_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        crate::initialize(None).unwrap();
+        let make = |gain| {
+            let shared = Arc::new(SharedAudio::new(
+                MixFormat::stereo_f32(48000),
+                0.5,
+                8.,
+                &DspSettings::default(),
+            ));
+            shared.set_normalization_gain_db(gain);
+            shared
+        };
+        let main = make(-4.);
+        let a = make(-6.);
+        let b = make(-9.);
+        let auxiliary = |shared: Arc<SharedAudio>| crate::shared::lanes::Auxiliary {
+            shared,
+            filter: None,
+            decoder: Mutex::new(crate::shared::lanes::LaneDecoder {
+                url: Default::default(),
+                thread: None,
+                commands: None,
+            }),
+        };
+        assert!(main
+            .lanes
+            .set(crate::shared::lanes::MultiBus::new(vec![auxiliary(
+                a.clone()
+            )]))
+            .is_ok());
+        crate::shared::lanes::install_lane_transition(&main, vec![auxiliary(b.clone())], false);
+        main.push_samples(&[0.; 128]);
+        main.mark_gain_marker(-2.);
+        let attached = main.clone();
+        call_core_command("test-eq-lane-session", move |runtime| {
+            runtime.dsp_settings.normalization_gain_db = -2.;
+            runtime.session = Some(PlaybackSession {
+                shared: attached,
+                output_thread: None,
+                filter_thread: None,
+                decode_thread: None,
+                decode_commands: None,
+                position_thread: None,
+            });
+            Ok(())
+        })
+        .unwrap();
+        SetEqualizerTask {
+            gains: vec![3.; EQ_BAND_COUNT],
+        }
+        .compute()
+        .unwrap();
+        for (lane, gain) in [(&main, -4.), (&a, -6.), (&b, -9.)] {
+            assert!((lane.normalization_gain() - 10.0f32.powf(gain / 20.)).abs() < 1e-6);
+            assert_eq!(lane.dsp_settings().normalization_gain_db, gain);
+            assert_eq!(lane.dsp_settings().equalizer[0], 3.);
+            let mut settings = lane.dsp_settings();
+            settings.normalization_gain_db = -2.;
+            settings.speed = 1.25;
+            lane.reset_filter_for_dsp_change(&settings);
+            assert!((lane.normalization_gain() - 10.0f32.powf(gain / 20.)).abs() < 1e-6);
+        }
+        SetNormalizationGainTask { gain_db: -3. }.compute().unwrap();
+        for lane in [&main, &a, &b] {
+            assert!((lane.normalization_gain() - 10.0f32.powf(-3. / 20.)).abs() < 1e-6);
+            assert_eq!(lane.dsp_settings().normalization_gain_db, -3.);
+        }
+        crate::destroy().unwrap();
+    }
 
     #[test]
     fn audio_effect_payload_normalizes_basic_dsp_mix() {

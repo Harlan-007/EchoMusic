@@ -1,7 +1,24 @@
 import { useThemeStore } from './theme';
+import {
+  DEFAULT_DAILY_LAUNCH_SETTINGS,
+  normalizeDailyLaunchSettings,
+  type DailyLaunchSettings,
+} from '../../shared/dailyLaunch';
+import {
+  DEFAULT_DAILY_QUIT_SETTINGS,
+  normalizeDailyQuitSettings,
+  type DailyQuitSettings,
+} from '../../shared/dailyQuit';
 import { emptyTitlebarLayout } from '../plugins/titlebar';
 import { emptyPlayerBarLayout } from '../layouts/playerBarActions';
 import { emptySidebarLayout } from '../layouts/sidebarLayout';
+import {
+  DEFAULT_DISCOVERY_CARD_KEYS,
+  DISCOVERY_CARD_DEFAULTS_VERSION,
+  moveDiscoveryCardKey,
+  resolveDiscoveryCardConfig,
+  toggleDiscoveryCardKey,
+} from '@/utils/discoveryCards';
 import {
   DEFAULT_WINDOW_BACKGROUND,
   normalizeWindowBackground,
@@ -48,6 +65,10 @@ import {
   parseDspPreset,
   type DspPresetBank,
 } from '../../shared/dspProviderSettings';
+import {
+  isLyricPageBackgroundStyleConflict,
+  type LyricPageBackgroundStyle,
+} from '../../shared/lyricPageBackground';
 
 /** 本地快捷键中不随平台变化的部分 */
 const COMMON_DEFAULT_SHORTCUT_LABELS: Record<string, string> = {
@@ -76,6 +97,10 @@ export const resolveDefaultShortcutLabels = (platform?: string | null): Record<s
 export const DEFAULT_SHORTCUT_LABELS: Record<string, string> = resolveDefaultShortcutLabels(
   typeof window !== 'undefined' ? window.electron?.platform : undefined,
 );
+
+/** 按平台解析域名亲和性默认开关：macOS 读取 Wi-Fi 需定位权限，默认关闭；其余平台默认开启。 */
+export const resolveDefaultDomainAffinityEnabled = (platform?: string | null): boolean =>
+  platform !== 'darwin';
 
 export const DEFAULT_GLOBAL_SHORTCUT_LABELS: Record<string, string> = {
   togglePlayback: '⌘⇧Space',
@@ -133,6 +158,10 @@ export const useSettingStore = defineStore('setting', {
     titlebarLayout: emptyTitlebarLayout(),
     playerBarLayout: emptyPlayerBarLayout(),
     sidebarLayout: emptySidebarLayout(),
+    // 首页「歌曲推荐」的卡片顺序（对齐 Next Recommendations 卡片配置）。
+    // 空数组表示尚未配置，读取时由 resolveRecommendationCardOrder 回填默认顺序。
+    recommendationCardOrder: [] as string[],
+    recommendationCardDefaultsVersion: 0,
     windowBackground: { ...DEFAULT_WINDOW_BACKGROUND },
     windowBackgroundActiveEnabled: false,
     windowBackgroundLive: false,
@@ -140,6 +169,8 @@ export const useSettingStore = defineStore('setting', {
     windowBackgroundNeedsRestart: false,
     windowBackgroundUnavailableReason: '',
     windowBackgroundActiveFrosted: null as boolean | null,
+    // 歌词页（如全屏封面皮肤）可临时挂起窗口透明与毛玻璃效果：仅渲染期生效，不持久化、不改写用户设置。
+    windowBackgroundSuspended: false,
     windowBackgroundStrategy: 'default' as WindowBackgroundStrategyId,
     windowBackgroundTransparentMode: 'layered' as WindowBackgroundTransparentMode,
     supportsWindowFrost: false,
@@ -173,14 +204,15 @@ export const useSettingStore = defineStore('setting', {
     /** 续播卡贴多久自己收走（秒） */
     resumeHintVisibleSecs: 10,
     volumeFade: true,
-    volumeFadeTime: 1000,
+    /** 开始播放时淡入时长（ms），对齐 EchoMusicNext：0–3000 ms，默认 400 ms，0 表示直接播放。 */
+    volumeFadeTime: 400,
     /** 歌曲过渡设置：无缝 / 淡入淡出 / 智能混音基础 / 智能混音进阶 / 关闭。 */
     trackTransitionMode: DEFAULT_TRACK_TRANSITION_MODE as TrackTransitionMode,
     /** 淡入淡出播放时长，0~15 秒。 */
     fadeCrossSecs: DEFAULT_FADE_CROSS_SECS,
     /** 节奏融合时是否把出曲变速对齐下一首 BPM。默认关，避免尾声听起来被催着走。 */
     automixMatchTempo: DEFAULT_AUTOMIX_MATCH_TEMPO,
-    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll',
+    lyricViewMode: 'cover' as 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv',
     lyricsPageProvider: 'host:cover',
     /** 皮肤名 → 皮肤配置。由各皮肤的 defaults/validate 解释，宿主只负责隔离与持久化。 */
     lyricsPageSkinConfigs: {} as Record<string, Record<string, unknown>>,
@@ -196,18 +228,36 @@ export const useSettingStore = defineStore('setting', {
     lyricCollapseHideControls: false,
     lyricPageBackgroundBlur: false,
     lyricPageBackgroundRhythm: false,
+    /**
+     * 播放页背景样式：'' 表示尚未由新设置面板写入，按上面的旧开关推导
+     * （见 shared/lyricPageBackground 的 resolveLyricPageBackground）。
+     */
+    lyricPageBackgroundStyle: '' as '' | LyricPageBackgroundStyle,
+    lyricPageBackgroundFps: 60,
+    lyricPageBackgroundFreezeOnPause: false,
+    /** 律动样式是否随音乐低频脉动。 */
+    lyricPageBackgroundBassPulse: false,
     /** 歌词页外观模式：深色 / 浅色 / 跟随主程序。默认深色保持历史沉浸体验。 */
     lyricPageAppearanceMode: 'dark' as LyricPageAppearanceMode,
     lyricFilterEnabled: false,
     lyricFilterPattern: '',
+    // 进度条点击/拖动时吸附歌词句首（与 EchoMusicNext 的 lyrics/snapToLyric 对应），默认开启
+    lyricSnapToLyric: true,
     autoNext: false,
     mvAudioFallbackEnabled: false,
+    domainAffinityEnabled: resolveDefaultDomainAffinityEnabled(
+      typeof window !== 'undefined' ? window.electron?.platform : undefined,
+    ),
     autoNextDelaySeconds: 3,
     autoNextMaxAttempts: 10,
     preventSleep: true,
     defaultAudioQuality: 'high' as AudioQualityValue,
     viperQualityEnabled: false,
     compatibilityMode: true,
+    /** 伴唱混音：同时加载人声、原声、伴奏三路并按比例混音；默认关闭 */
+    stemMixingEnabled: false,
+    /** 伴唱混音比例：-1 人声、0 原声、1 伴奏 */
+    stemBalance: 0,
     globalShortcutsEnabled: false,
     shortcutConflictPromptEnabled: true,
     shortcutBindings: {} as Record<string, string>,
@@ -231,6 +281,8 @@ export const useSettingStore = defineStore('setting', {
     taskbarProgress: true,
     volumeNormalization: true,
     volumeNormalizationLufs: -14,
+    // 本机输出补偿增益（dB，0~6，步进 0.1），与音量及响度均衡独立叠加。
+    outputGainDb: 0,
     impulseResponseEnabled: false,
     selectedImpulseResponseId: '',
     impulseResponseFiles: [] as SpatialAudioEffectEntry[],
@@ -261,6 +313,8 @@ export const useSettingStore = defineStore('setting', {
     highDpiEnabled: false,
     dpiScale: 1,
     autoLaunch: false,
+    dailyLaunch: { ...DEFAULT_DAILY_LAUNCH_SETTINGS } as DailyLaunchSettings,
+    dailyQuit: { ...DEFAULT_DAILY_QUIT_SETTINGS } as DailyQuitSettings,
     startMinimized: false,
     logLevel: 'info' as AppLogLevel,
     logApiResponseBody: false,
@@ -329,11 +383,26 @@ export const useSettingStore = defineStore('setting', {
     floatingSurfaceFrosted: () => useThemeStore().floatingSurfaceFrosted,
     theme: () => useThemeStore().displayMode,
     effectiveWindowBackground: (state) =>
-      resolveWindowBackground(
-        state.windowBackground,
-        state.windowBackgroundActiveEnabled,
-        state.windowBackgroundActiveFrosted,
-      ),
+      state.windowBackgroundSuspended
+        ? { ...DEFAULT_WINDOW_BACKGROUND }
+        : resolveWindowBackground(
+            state.windowBackground,
+            state.windowBackgroundActiveEnabled,
+            state.windowBackgroundActiveFrosted,
+          ),
+    /**
+     * 背景样式与窗口透明/毛玻璃效果冲突：透明度大于 95 或开启窗口毛玻璃时禁用背景样式调节。
+     * 全屏封面临时挂起窗口效果时解除限制；恢复后再参考主题偏好与实际毛玻璃状态。
+     */
+    lyricPageBackgroundStyleConflict(): boolean {
+      if (this.windowBackgroundSuspended) return false;
+      const themeStore = useThemeStore();
+      return isLyricPageBackgroundStyleConflict(
+        themeStore.windowTransparency,
+        themeStore.activePreferences.windowFrosted === true ||
+          this.effectiveWindowBackground.frosted,
+      );
+    },
     windowBackgroundRestartRequired: (state) => state.windowBackgroundNeedsRestart,
     /** Transition mode guarded against unknown persisted values. */
     effectiveTrackTransitionMode: (state): TrackTransitionMode =>
@@ -342,6 +411,36 @@ export const useSettingStore = defineStore('setting', {
         : DEFAULT_TRACK_TRANSITION_MODE,
   },
   actions: {
+    /** 读取并规范化首页推荐卡片顺序；首次读取或迁移旧默认时回写设置。 */
+    resolveRecommendationCardOrder(): string[] {
+      const resolved = resolveDiscoveryCardConfig(
+        this.recommendationCardOrder,
+        this.recommendationCardDefaultsVersion,
+      );
+      if (resolved.changed) {
+        this.recommendationCardOrder = resolved.keys;
+        this.recommendationCardDefaultsVersion = resolved.version;
+      }
+      return resolved.keys;
+    },
+    /** 添加/移除推荐卡片；至少保留一项。 */
+    toggleRecommendationCard(key: string) {
+      const next = toggleDiscoveryCardKey(this.resolveRecommendationCardOrder(), key);
+      this.recommendationCardOrder = next;
+    },
+    /** 调整推荐卡片顺序（管理推荐弹窗拖动排序）。 */
+    moveRecommendationCard(from: number, to: number) {
+      this.recommendationCardOrder = moveDiscoveryCardKey(
+        this.resolveRecommendationCardOrder(),
+        from,
+        to,
+      );
+    },
+    /** 恢复默认推荐卡片顺序。 */
+    restoreRecommendationCardDefaults() {
+      this.recommendationCardOrder = [...DEFAULT_DISCOVERY_CARD_KEYS];
+      this.recommendationCardDefaultsVersion = DISCOVERY_CARD_DEFAULTS_VERSION;
+    },
     configureDspProvider(
       provider: Pick<DspProviderRecord, 'providerId' | 'path'>,
       mode: 'headphone' | 'speaker' = 'speaker',
@@ -419,6 +518,15 @@ export const useSettingStore = defineStore('setting', {
       this.windowBackgroundFrostLive = result.frostLive === true;
       this.windowBackgroundNeedsRestart = result.restartRequired === true;
       this.windowBackgroundUnavailableReason = result.unavailableReason || '';
+      applyWindowBackground(this.effectiveWindowBackground, {
+        transparentMode: this.windowBackgroundTransparentMode,
+      });
+    },
+    setWindowBackgroundSuspended(suspended: boolean) {
+      if (this.windowBackgroundSuspended === suspended) return;
+      this.windowBackgroundSuspended = suspended;
+      // 立即把窗口背景的渲染态切到「无效果 / 恢复原值」，原生窗口材质本身不需要重配，
+      // 歌词页用不透明背景覆盖整窗；退出歌词页后按用户原设置恢复。
       applyWindowBackground(this.effectiveWindowBackground, {
         transparentMode: this.windowBackgroundTransparentMode,
       });
@@ -557,6 +665,54 @@ export const useSettingStore = defineStore('setting', {
     syncAutoLaunch() {
       if (window.electron?.ipcRenderer) {
         window.electron.ipcRenderer.send('update-auto-launch', this.autoLaunch);
+      }
+    },
+    /** 更新每日定时启动设置：先本地生效，主进程同步系统计划任务失败时回滚。 */
+    async updateDailyLaunch(
+      patch: Partial<DailyLaunchSettings>,
+    ): Promise<{ ok: boolean; error?: string }> {
+      const ipc = window.electron?.ipcRenderer;
+      const previous = normalizeDailyLaunchSettings(this.dailyLaunch);
+      const next = normalizeDailyLaunchSettings({ ...previous, ...patch });
+      this.dailyLaunch = next;
+      if (!ipc?.invoke) return { ok: true };
+      try {
+        const result = await ipc.invoke('daily-launch:update', next);
+        if (!result?.ok) {
+          this.dailyLaunch = previous;
+          return {
+            ok: false,
+            error: typeof result?.error === 'string' ? result.error : undefined,
+          };
+        }
+        return { ok: true };
+      } catch (error) {
+        this.dailyLaunch = previous;
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    /** 更新每日定时退出设置：先本地生效，主进程保存/重排定时器失败时回滚。 */
+    async updateDailyQuit(
+      patch: Partial<DailyQuitSettings>,
+    ): Promise<{ ok: boolean; error?: string }> {
+      const ipc = window.electron?.ipcRenderer;
+      const previous = normalizeDailyQuitSettings(this.dailyQuit);
+      const next = normalizeDailyQuitSettings({ ...previous, ...patch });
+      this.dailyQuit = next;
+      if (!ipc?.invoke) return { ok: true };
+      try {
+        const result = await ipc.invoke('daily-quit:update', next);
+        if (!result?.ok) {
+          this.dailyQuit = previous;
+          return {
+            ok: false,
+            error: typeof result?.error === 'string' ? result.error : undefined,
+          };
+        }
+        return { ok: true };
+      } catch (error) {
+        this.dailyQuit = previous;
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
     },
     syncStartMinimized() {
@@ -869,6 +1025,7 @@ export const useSettingStore = defineStore('setting', {
       'windowBackground',
       'windowBackgroundActiveEnabled',
       'windowBackgroundActiveFrosted',
+      'windowBackgroundSuspended',
       'windowBackgroundStrategy',
       'windowBackgroundTransparentMode',
       'supportsWindowFrost',

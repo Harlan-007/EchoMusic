@@ -5,6 +5,7 @@ import { dirname, basename } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as audio from '../src/shared/audio.ts';
 
 const require = createRequire(import.meta.url);
 const noop = () => {};
@@ -161,6 +162,7 @@ test('audio player registers the bridge before initialization, including after r
       order.push('initialize');
       handler(null, { level: 'info', message: 'initialized' });
     },
+    setOutputGainDb() {},
     destroy() {
       order.push('destroy');
     },
@@ -180,6 +182,7 @@ test('audio player registers the bridge before initialization, including after r
     '../networkPolicy': {},
     '../dohResolver': { getDohResolverUrls: () => [] },
     '../../shared/audioEffectSupport': {},
+    '../../shared/audio': audio,
   });
   const controller = new PlayerController();
   controller.resolveAddonPath = () => '/test/audio.node';
@@ -288,6 +291,12 @@ test('AirPlay logs are wired before connect and output initialization does not d
       },
     },
     './airplayBonjourDiagnostics': {},
+    './xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener: noop,
+      }),
+    },
   });
   initOutputRuntime(() => null);
   initOutputRuntime(() => null);

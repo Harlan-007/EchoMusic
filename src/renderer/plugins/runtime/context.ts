@@ -53,6 +53,8 @@ import { createPluginResourceApi } from './resources';
 import { createPluginBackupsApi, type PluginBackupsApi } from './backups';
 import { createPluginGraphicsApi, type PluginGraphicsApi } from './graphics';
 import { createServerInterceptApi, type PluginServerInterceptApi } from './serverIntercept';
+import { createPluginTouchpadApi } from './touchpad';
+import type { PluginTouchpadApi } from '../../../shared/touchpad';
 
 type PluginCallbackRunner = <T>(
   pluginId: string,
@@ -107,6 +109,9 @@ export interface EchoPluginContext {
   graphics: PluginGraphicsApi;
   appearance: ReturnType<typeof createAppearanceApi>;
   fonts: ReturnType<typeof createFontsApi>;
+  input: {
+    touchpad: PluginTouchpadApi;
+  };
   cover: PluginCoverApi;
   scroll: ReturnType<typeof createScrollApi>;
   appIcons: {
@@ -172,6 +177,7 @@ export interface EchoPluginContext {
     onSeek: (handler: (payload: PlayerEventPayload) => void) => () => void;
     onError: (handler: (payload: PlayerEventPayload) => void) => () => void;
     onTimeUpdate: (handler: (payload: PlayerEventPayload) => void) => () => void;
+    onAbLoopChange: (handler: (payload: PlayerEventPayload) => void) => () => void;
     on: (event: PlayerEventName, handler: (payload: PlayerEventPayload) => void) => () => void;
   };
   dom: {
@@ -282,6 +288,13 @@ export const createPluginContext = (
     }),
     appearance: createAppearanceApi(descriptor.id, apiDeps),
     fonts: createFontsApi(),
+    input: {
+      touchpad: createPluginTouchpadApi(descriptor, {
+        addDisposable,
+        runCallback: (source, callback) =>
+          runPluginCallback(descriptor.id, source, callback, undefined),
+      }),
+    },
     cover: createCoverApi(() => themeStore.sourceColor),
     scroll: createScrollApi(descriptor.id, addDisposable, runPluginCallback),
     appIcons: {
@@ -413,6 +426,7 @@ export const createPluginContext = (
       onSeek: (handler) => registerPlayerEvent('seek', handler),
       onError: (handler) => registerPlayerEvent('error', handler),
       onTimeUpdate: (handler) => registerPlayerEvent('timeupdate', handler),
+      onAbLoopChange: (handler) => registerPlayerEvent('abloopchange', handler),
       on: (event, handler) => registerPlayerEvent(event, handler),
     },
     dom: createDomApi(descriptor.id, addDisposable, runPluginCallback),

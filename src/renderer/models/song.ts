@@ -33,9 +33,52 @@ export interface SongArtist {
   pic?: string;
 }
 
+/** 推荐流歌曲附带的推荐说明（发现页卡片 / 新歌速递等）。 */
+export interface SongRecommendationCurator {
+  id?: string | number;
+  name?: string;
+  avatarUrl?: string;
+}
+
+export interface SongRecommendation {
+  /** 一句话推荐（新歌速递 recommend_reason 等）。 */
+  headline?: string;
+  /** 推荐详情文案（发现页卡片 rec_info 等）。 */
+  detail?: string;
+  curator?: SongRecommendationCurator;
+  artworkUrl?: string;
+}
+
+/**
+ * 歌曲持久化/来源元数据（对齐 Next 端 metadata 字段约定）：
+ * - `plugin_source`：私有插件源命名空间（`pluginSource` 的持久化形态），非空时不参与公开曲库归组；
+ * - `cloud_source.song_id`：云端来源携带的曲库版本号（MixSongID）。
+ * 常规路径由宿主在入队/入库时维护，插件无需手工构造这些字段。
+ */
+export interface SongMetadata {
+  /** 私有插件源命名空间（`pluginSource` 的持久化形态）；非空时不参与公开曲库归组与云端删除。 */
+  plugin_source?: string;
+  /** 云端来源信息；`song_id` 为酷狗曲库版本号（MixSongID，支持超 2^53 的十进制字符串）。 */
+  cloud_source?: {
+    song_id?: string | number;
+    [key: string]: unknown;
+  };
+  [key: string]: unknown;
+}
+
 export interface Song {
   id: string;
+  /**
+   * 部分上游 mapper 写入的 audio_id（不保证是 MixSongID）；播放历史版本归组请使用 `mixSongId`
+   * 或显式 `song_id`，勿依赖本字段。
+   */
   songId?: string | number;
+  /**
+   * 显式酷狗曲库版本号（MixSongID）的十进制表示，推荐十进制字符串以精确保留超出 2^53 的值。
+   * 对齐 Next 内部 `song_id` 字段：优先于 `mixSongId`/`id` 参与最近播放分组与本地版本行标识；
+   * 与部分上游 mapper 写入 audio_id 的 `songId` 不同，本字段只表达 MixSongID。
+   */
+  song_id?: string | number;
   title: string;
   name?: string;
   artist: string;
@@ -77,6 +120,7 @@ export interface Song {
   listenTogetherCanPlay?: number;
   /** 众乐房计费类型：1=免费，2/3=VIP，4/5/6=单曲或专辑付费。 */
   listenTogetherGenting?: number;
+  /** 酷狗曲库版本号（MixSongID，对应 Next PlaybackTrack.songId；十进制字符串可精确保留超 2^53 值）。 */
   mixSongId: string | number;
   fileId?: string | number;
   /** 歌单中的全局自定义顺序（need_sort 返回），0 位于最前。 */
@@ -101,6 +145,12 @@ export interface Song {
    * 插件不得信任或自行伪造该字段（非本插件前缀会被宿主重写）。
    */
   pluginSource?: string;
+  /** 本地文件路径（本地曲库/本地文件曲目）；非空时不参与公开曲库归组与云端删除。 */
+  local_path?: string;
+  /** `local_path` 的驼峰兼容字段；同样视为本地文件，不参与公开曲库归组。 */
+  localPath?: string;
+  /** 持久化/来源元数据（插件源标记、云端来源版本号等）；常规路径由宿主自动维护。 */
+  metadata?: SongMetadata;
   lyric?: string;
   /** Current reader tags for lyric selection; runtime only, excluded from queues/history. */
   embeddedMetadata?: { title?: string; artist?: string; lyric?: string };
@@ -114,9 +164,13 @@ export interface Song {
   isOriginal?: boolean;
   recDesc?: string;
   similarDesc?: string;
+  /** 推荐流元数据（封面、推荐人、推荐理由），仅推荐来源歌曲携带。 */
+  recommendation?: SongRecommendation;
   /** 私人 FM 当前推荐标记（click_red / cancel_red 等操作建议回传）。 */
   curMark?: string;
   playCount?: number;
+  /** 听歌排行中的听歌次数（仅排行列表使用，不参与本地历史统计） */
+  listenCount?: number;
   lastPlayedAt?: number;
   historyKey?: string;
 }

@@ -27,6 +27,12 @@ const evaluate = (source, dependencies = {}) => {
   return module.exports;
 };
 const descriptor = parse(read('src/renderer/views/details/SongDetail.vue')).descriptor;
+test('成就卡片按自身内容高度顶部对齐，不因同排日期而拉伸', () => {
+  const styles = descriptor.styles.map((style) => style.content).join('\n');
+  const listStyle = styles.match(/\.song-achievement-list\s*\{([^}]+)\}/)?.[1];
+  assert.ok(listStyle);
+  assert.match(listStyle, /align-items:\s*start\s*;/);
+});
 const script = compileScript(descriptor, { id: 'song-availability' }).content;
 const render = evaluate(
   compileTemplate({
@@ -67,14 +73,11 @@ const shared = evaluate(read('src/renderer/utils/mappers/shared.ts'), {
 const extractors = evaluate(read('src/renderer/utils/extractors.ts'), {
   '../../shared/object': evaluate(read('src/shared/object.ts')),
 });
+const albumAudios = evaluate(read('src/renderer/utils/albumAudios.ts'), {
+  '../../shared/object': evaluate(read('src/shared/object.ts')),
+});
 const metadataMapping = evaluate(read('src/renderer/utils/mappers/songMetadata.ts'), {
   './shared': shared,
-});
-const { createSongMetadataCompleter } = evaluate(read('src/renderer/services/songMetadata.ts'), {
-  '@/api/music': {},
-  '@/utils/mappers/songMetadata': metadataMapping,
-  '@/utils/mappers/shared': shared,
-  '@/utils/logger': { warn() {} },
 });
 const shareUtils = evaluate(read('src/renderer/utils/share.ts'), {
   '@/stores/user': {},
@@ -84,14 +87,14 @@ const shareUtils = evaluate(read('src/renderer/utils/share.ts'), {
 const hash = 'A'.repeat(32);
 const songRecord = { base: { album_audio_id: 123, songname: '真实歌曲' }, hash };
 
-function fixture(t, query = {}, id = '123') {
+function fixture(t, query = {}, id = '123', routeName = 'song-detail') {
   const scope = vue.effectScope();
   const unmounts = [];
   t.after(() => {
     unmounts.forEach((fn) => fn());
     scope.stop();
   });
-  const route = { params: { id }, query: { type: 'music', hash, ...query } };
+  const route = { name: routeName, params: { id }, query: { type: 'music', hash, ...query } };
   const api = {
     getSongPrivilegeLite: async () => ({ status: 1, data: [{}] }),
     getSongMetadata: async () => ({ status: 1, data: [] }),
@@ -99,10 +102,33 @@ function fixture(t, query = {}, id = '123') {
     getSongRankingFilter: async () => ({ status: 1, data: { list: [] } }),
   };
   const pushes = [];
-  const completeSongMetadata = createSongMetadataCompleter({
-    fetch: (ids) => api.getSongMetadata(ids),
-    now: Date.now,
-  });
+  const commentCalls = [];
+  const commentResult = () => ({ status: 1, data: { list: [], count: 0 } });
+  const commentApi = {
+    getMusicComments: async (...args) => {
+      commentCalls.push(['legacy', ...args]);
+      return commentResult();
+    },
+    getMusicMainComments: async (...args) => {
+      commentCalls.push(['main', ...args]);
+      return commentResult();
+    },
+    getMusicTopLikedComments: async (...args) => {
+      commentCalls.push(['hot', ...args]);
+      return commentResult();
+    },
+    getMusicNewestComments: async (...args) => {
+      commentCalls.push(['new', ...args]);
+      return commentResult();
+    },
+    getPlaylistComments: async () => commentResult(),
+    getAlbumComments: async () => commentResult(),
+    getMusicClassifyComments: async () => commentResult(),
+    getMusicHotwordComments: async () => commentResult(),
+    getFavoriteCount: async () => ({ status: 1, data: { list: [] } }),
+    getCommentCount: async () => ({ status: 1, data: {} }),
+  };
+  const commentTab = vue.ref('all');
   const dependencies = {
     vue: { ...vue, onMounted() {}, onBeforeUnmount: (fn) => unmounts.push(fn) },
     '@vueuse/core': {
@@ -112,13 +138,12 @@ function fixture(t, query = {}, id = '123') {
       useRoute: () => route,
       useRouter: () => ({ push: (value) => pushes.push(value) }),
     },
-    '@/api/comment': {},
+    '@/api/comment': commentApi,
     '@/api/music': api,
-    '@/utils/mappers': {},
+    '@/utils/mappers': { mapCommentItem: (item) => item },
     '@/utils/mappers/shared': shared,
     '@/utils/mappers/songMetadata': metadataMapping,
-    '@/services/songMetadata': { completeSongMetadata },
-    '@/utils/commentVipCache': {},
+    '@/utils/commentVipCache': { enrichCommentsWithYoungVip: async (items) => items },
     '@/utils/song': songUtils,
     '@/utils/artistLinks': artistLinks,
     '@/utils/playback': {},
@@ -133,13 +158,15 @@ function fixture(t, query = {}, id = '123') {
     },
     '@/composables/useRouteTabs': {
       useRouteTabs: () => ({
-        state: { tab: vue.ref('detail'), commentTab: vue.ref('all') },
-        select() {},
+        state: { tab: vue.ref('detail'), commentTab },
+        select: async (patch) => {
+          if (typeof patch.commentTab === 'string') commentTab.value = patch.commentTab;
+        },
         isActive: vue.ref(true),
       }),
     },
     '@/stores/setting': { useSettingStore: () => ({}) },
-    '@/stores/toast': { useToastStore: () => ({}) },
+    '@/stores/toast': { useToastStore: () => ({ loadFailed() {} }) },
     '@/stores/playlist': {
       usePlaylistStore: () => ({ playbackQueueList: [], getCreatedPlaylists: () => [] }),
       isTransientPlaybackQueue: () => false,
@@ -150,7 +177,15 @@ function fixture(t, query = {}, id = '123') {
   for (const name of script.matchAll(/from ['"]([^'"]+\.vue)['"]/g)) dependencies[name[1]] = {};
   const component = evaluate(script, dependencies).default;
   const view = scope.run(() => component.setup({}, { expose() {} }));
-  return { view, api, pushes, unmount: () => unmounts.forEach((fn) => fn()) };
+  return {
+    view,
+    api,
+    pushes,
+    commentApi,
+    commentCalls,
+    commentTab,
+    unmount: () => unmounts.forEach((fn) => fn()),
+  };
 }
 
 async function renderView(view) {
@@ -312,11 +347,294 @@ test('unmount prevents an old response from replacing the unavailable state', as
   assert.equal(ranking.mock.callCount(), 0);
 });
 
+test('song-detail 与 song-comments 省略或传空 query.type 时默认按单曲 music 处理', async (t) => {
+  for (const routeName of ['song-detail', 'song-comments']) {
+    for (const override of [{ type: '' }, { type: undefined }]) {
+      const f = fixture(t, override, '123', routeName);
+      assert.equal(f.view.type, 'music');
+      assert.equal(f.view.isMusicType.value, true);
+      f.commentCalls.length = 0;
+      await f.view.fetchComments(true);
+      assert.ok(
+        f.commentCalls.some(([kind]) => kind === 'main'),
+        `${routeName} 默认 type 应拉取音乐评论列表而非专辑评论`,
+      );
+      assert.ok(!f.commentCalls.some(([kind]) => kind === 'album' || kind === 'playlist'));
+    }
+  }
+});
+
 test('album and playlist comment routes retain their existing header', async (t) => {
   for (const type of ['album', 'playlist']) {
     const f = fixture(t, { type, title: '评论资源' });
     assert.ok((await renderView(f.view)).includes('data-song-header'));
   }
+});
+
+test('song comments default to the main list and switch between hot and newest orders', async (t) => {
+  const f = fixture(t);
+  assert.ok(descriptor.template.content.includes("['全部评论', '热度', '时间']"));
+  assert.ok(descriptor.template.content.includes("['分类评论', '热词评论']"));
+
+  await f.view.fetchComments(true);
+  const mainCall = f.commentCalls.find(([kind]) => kind === 'main');
+  assert.ok(mainCall);
+  assert.equal(mainCall[1], '123');
+  assert.equal(mainCall[4].hash, hash);
+
+  f.view.activeCommentOrderIndex.value = 1;
+  await new Promise((resolve) => setImmediate(resolve));
+  const hotCall = f.commentCalls.find(([kind]) => kind === 'hot');
+  assert.ok(hotCall);
+  assert.deepEqual(hotCall.slice(1, 4), ['123', hash, 1]);
+
+  f.view.activeCommentOrderIndex.value = 2;
+  await new Promise((resolve) => setImmediate(resolve));
+  const newCall = f.commentCalls.find(([kind]) => kind === 'new');
+  assert.ok(newCall);
+  assert.deepEqual(newCall.slice(1, 4), ['123', hash, 1]);
+
+  // 切回分类评论时顺序页签不再高亮，点回「全部评论」恢复默认顺序
+  f.commentTab.value = 'classify';
+  assert.equal(f.view.activeCommentOrderIndex.value, -1);
+  f.view.activeCommentOrderIndex.value = 0;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.commentTab.value, 'all');
+  assert.equal(f.view.activeCommentOrderIndex.value, 0);
+});
+
+test('完整歌曲信息仍显式请求扩展字段并展示歌曲节奏', async (t) => {
+  const f = fixture(t, {
+    title: '海阔天空',
+    artist: 'BEYOND',
+    album: '乐与怒',
+    albumId: '973001',
+    artistId: '7249',
+    cover: 'https://example.com/cover.jpg',
+  });
+  f.api.getSongPrivilegeLite = async () => ({
+    status: 1,
+    data: [
+      {
+        base: { album_audio_id: 123, songname: '海阔天空' },
+        authors: [{ base: { author_id: 7249, author_name: 'BEYOND' } }],
+        hash,
+      },
+    ],
+  });
+  const calls = [];
+  f.api.getSongMetadata = async (...args) => {
+    calls.push(args);
+    return {
+      status: 1,
+      data: [
+        {
+          __status: 1,
+          base: { album_audio_id: 123 },
+          extra: { bpm: 76, bpm_type: '2', bpm_desc: '中(BPM 76)' },
+        },
+      ],
+    };
+  };
+  await f.view.fetchDetailData();
+  assert.deepEqual(calls, [[['123'], 'album_info,base,authors.base,extra,ips_full']]);
+  assert.equal(f.view.songTempo.value, '中(BPM 76)');
+  assert.equal(f.view.hasDetailContent.value, true);
+  const html = await renderView(f.view);
+  assert.ok(html.includes('歌曲节奏'));
+  assert.ok(html.includes('中(BPM 76)'));
+  assert.ok(!html.includes('暂无更多歌曲详情'));
+});
+
+for (const [extra, expected] of [
+  [{ bpm: '115', bpm_desc: ' ' }, '115 BPM'],
+  [{ bpm: 0, bpm_type: '3' }, ''],
+  [{ bpm: -76 }, ''],
+  [{ bpm: 'invalid', bpm_desc: {} }, ''],
+  [null, ''],
+]) {
+  test(`节奏缺失时不猜测快慢：${JSON.stringify(extra)}`, async (t) => {
+    const f = fixture(t);
+    f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+    f.api.getSongMetadata = async () => ({
+      status: 1,
+      data: [{ base: { album_audio_id: 123 }, extra }],
+    });
+    await f.view.fetchDetailData();
+    assert.equal(f.view.songTempo.value, expected);
+    const html = await renderView(f.view);
+    assert.equal(html.includes('歌曲节奏'), !!expected);
+    assert.ok(!html.includes('[object Object]'));
+  });
+}
+
+test('扩展信息失败或返回其他版本时保留已经展示的节奏', async (t) => {
+  const f = fixture(t);
+  f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+  f.api.getSongMetadata = async () => ({
+    status: 1,
+    data: [{ base: { album_audio_id: 123 }, extra: { bpm_desc: '快(BPM 115)' } }],
+  });
+  await f.view.fetchDetailData();
+  for (const response of [
+    { status: 0, error_code: 20010 },
+    { status: 1, data: [] },
+    {
+      status: 1,
+      data: [{ __status: 0, base: { album_audio_id: 123 }, extra: { bpm_desc: '无效' } }],
+    },
+    { status: 1, data: [{ base: { album_audio_id: 456 }, extra: { bpm_desc: '其他版本' } }] },
+  ]) {
+    f.api.getSongMetadata = async () => response;
+    await f.view.fetchDetailData();
+    assert.equal(f.view.songTempo.value, '快(BPM 115)');
+  }
+  f.api.getSongMetadata = async () => {
+    throw new Error('offline');
+  };
+  await f.view.fetchDetailData();
+  assert.equal(f.view.songTempo.value, '快(BPM 115)');
+  assert.equal(f.view.detailFailed.value, true);
+  assert.equal(f.view.canUseSongActions.value, true);
+});
+
+// ips_full 名称及日期取自 2026-12-19 实测响应，覆盖有日期及占位日期条目。
+const achievementRecords = [
+  { publish_date: '2013-05-17', name: '《中国合伙人》电影插曲' },
+  { publish_date: '0001-01-01', name: '《百听不厌》' },
+  { publish_date: '0000-00-00', name: '《第16届十大中文金曲》奖项十大中文金曲' },
+  { publish_date: '0000-00-00', name: '《TOP500上榜999+次》' },
+];
+
+test('成就日期仅在悬停提示中显示，隐藏占位日期并忽略无效条目', async (t) => {
+  const f = fixture(t);
+  f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+  f.api.getSongMetadata = async () => ({
+    status: 1,
+    data: [
+      {
+        base: { album_audio_id: 123 },
+        ips_full: [
+          ...achievementRecords,
+          achievementRecords[0],
+          null,
+          {},
+          '无效',
+          { name: {} },
+          { name: ' ' },
+        ],
+      },
+    ],
+  });
+  await f.view.fetchDetailData();
+  assert.equal(f.view.songAchievements.value.length, 4);
+  assert.equal(f.view.hasDetailContent.value, true);
+  const html = await renderView(f.view);
+  assert.ok(html.includes('歌曲成就'));
+  for (const item of achievementRecords) assert.ok(html.includes(item.name));
+  assert.ok(html.includes('title="2013-05-17"'));
+  assert.ok(!html.includes('<time'));
+  assert.ok(!html.replace(/title="[^"]*"/g, '').includes('2013-05-17'));
+  const cards = [...html.matchAll(/<div class="song-achievement-item"([^>]*)>/g)];
+  assert.equal(cards.length, 4);
+  assert.match(cards[0][1], /title="2013-05-17"/);
+  for (const card of cards.slice(1)) assert.ok(!card[1].includes('title='));
+  assert.ok(!html.includes('0001-01-01'));
+  assert.ok(!html.includes('0000-00-00'));
+  assert.ok(!html.includes('[object Object]'));
+  assert.ok(!html.includes('展开全部'));
+  assert.ok(!html.includes('暂无更多歌曲详情'));
+});
+
+test('大量成就默认展示八项，支持展开全部和收起', async (t) => {
+  const f = fixture(t);
+  f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+  f.api.getSongMetadata = async () => ({
+    status: 1,
+    data: [
+      {
+        base: { album_audio_id: 123 },
+        ips_full: Array.from({ length: 20 }, (_, index) => ({ name: `成就第${index + 1}项` })),
+      },
+    ],
+  });
+  await f.view.fetchDetailData();
+  assert.equal(f.view.visibleSongAchievements.value.length, 8);
+  let html = await renderView(f.view);
+  assert.ok(html.includes('展开全部 20 项成就'));
+  assert.ok(!html.includes('成就第9项'));
+  f.view.achievementsExpanded.value = true;
+  assert.equal(f.view.visibleSongAchievements.value.length, 20);
+  html = await renderView(f.view);
+  assert.ok(html.includes('成就第20项'));
+  assert.ok(html.includes('收起成就'));
+  f.view.achievementsExpanded.value = false;
+  assert.equal(f.view.visibleSongAchievements.value.length, 8);
+});
+
+for (const ips of [undefined, null, [], {}, [null, {}, { name: ' ' }]]) {
+  test(`空或无效成就不展示区块：${JSON.stringify(ips)}`, async (t) => {
+    const f = fixture(t);
+    f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+    f.api.getSongMetadata = async () => ({
+      status: 1,
+      data: [{ base: { album_audio_id: 123 }, ips_full: ips }],
+    });
+    await f.view.fetchDetailData();
+    assert.deepEqual(f.view.songAchievements.value, []);
+    const html = await renderView(f.view);
+    assert.ok(!html.includes('歌曲成就'));
+    assert.equal(f.view.detailFailed.value, false);
+  });
+}
+
+test('成就请求失败或错误版本不会清空已有内容，有效空列表可以清空', async (t) => {
+  const f = fixture(t);
+  f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+  f.api.getSongMetadata = async () => ({
+    status: 1,
+    data: [{ base: { album_audio_id: 123 }, ips_full: achievementRecords }],
+  });
+  await f.view.fetchDetailData();
+  const previous = f.view.songAchievements.value;
+  for (const response of [
+    { status: 0, error_code: 20010 },
+    { status: 1, data: [] },
+    { status: 1, data: [{ base: { album_audio_id: 456 }, ips_full: [] }] },
+    { status: 1, data: [{ __status: 0, base: { album_audio_id: 123 }, ips_full: [] }] },
+  ]) {
+    f.api.getSongMetadata = async () => response;
+    await f.view.fetchDetailData();
+    assert.equal(f.view.songAchievements.value, previous);
+  }
+  f.api.getSongMetadata = async () => {
+    throw new Error('offline');
+  };
+  await f.view.fetchDetailData();
+  assert.equal(f.view.songAchievements.value, previous);
+  assert.equal(f.view.detailFailed.value, true);
+  f.api.getSongMetadata = async () => ({
+    status: 1,
+    data: [{ base: { album_audio_id: 123 }, ips_full: [] }],
+  });
+  await f.view.fetchDetailData();
+  assert.deepEqual(f.view.songAchievements.value, []);
+});
+
+test('卸载后到达的成就响应不能回写页面', async (t) => {
+  const f = fixture(t);
+  f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [songRecord] });
+  let resolve;
+  f.api.getSongMetadata = () =>
+    new Promise((done) => {
+      resolve = done;
+    });
+  const pending = f.view.fetchDetailData();
+  while (!resolve) await Promise.resolve();
+  f.unmount();
+  resolve({ status: 1, data: [{ base: { album_audio_id: 123 }, ips_full: achievementRecords }] });
+  await pending;
+  assert.deepEqual(f.view.songAchievements.value, []);
 });
 
 // Selected fields from live /privilege/lite and /krm/audio responses, 2026-10-12.
@@ -424,6 +742,22 @@ test('ordinary audio_id is never used to join song metadata', async (t) => {
   const metadata = t.mock.method(f.api, 'getSongMetadata');
   await f.view.fetchDetailData();
   assert.equal(metadata.mock.callCount(), 0);
+  assert.equal(f.view.songDataId.value, '');
+});
+
+test('数据标签页使用专辑歌曲身份与真实评论统计', async (t) => {
+  const f = fixture(t, { hash: sharedSongRecord.hash }, sharedSongRecord.hash);
+  assert.equal(f.view.songDataId.value, '');
+  assert.equal(f.view.songDataCommentCount.value, null);
+  f.api.getSongPrivilegeLite = async () => ({ status: 1, data: [sharedSongRecord] });
+  await f.view.fetchDetailData();
+  assert.equal(f.view.songDataId.value, '573072668');
+  f.view.commentCountData.value = { status: 1, data: { [sharedSongRecord.hash]: 61488 } };
+  assert.equal(f.view.songDataCommentCount.value, 61488);
+  f.view.mainTab.value = 'data';
+  const html = await renderView(f.view);
+  assert.ok(html.includes('数据'));
+  assert.ok(html.includes('value="data"'));
 });
 
 test('unmount rejects a late metadata completion', async (t) => {
@@ -480,6 +814,7 @@ test('share resolution carries album_audio_id but never treats album_id zero as 
       useRouter: () => ({ replace: (route) => replacements.push(route) }),
     },
     '@/api/album': {},
+    '@/utils/albumAudios': albumAudios,
     '@/api/artist': {},
     '@/api/listenTogether': {},
     '@/api/playlist': {},
@@ -552,11 +887,13 @@ test('a removed song share enriches identity from lyrics and album songs', async
       useRouter: () => ({ replace: (route) => replacements.push(route) }),
     },
     '@/api/album': {
+      getAlbumAudios: async () => ({ status: 0 }),
       getAlbumSongs: async (id) => {
         albumCalls.push(id);
         return { status: 1, data: { total: 1, songs: [albumSong] } };
       },
     },
+    '@/utils/albumAudios': albumAudios,
     '@/api/artist': {},
     '@/api/listenTogether': {},
     '@/api/playlist': {},
@@ -598,4 +935,25 @@ test('a removed song share enriches identity from lyrics and album songs', async
   assert.equal(replacements[0].query.artist, '宋冬野');
   assert.equal(replacements[0].query.album, '我想和你好好的 电影原声带');
   assert.equal(replacements[0].query.albumId, '528463');
+});
+
+test('query.type 白名单校验：非法值、空值回退 music，合法 playlist/album 保留', async (t) => {
+  for (const invalid of ['foo', 'Music', '', ' music', 'album;drop']) {
+    const f = fixture(t, { type: invalid });
+    assert.equal(f.view.type, 'music', `非法 type=${JSON.stringify(invalid)} 应回退 music`);
+    assert.equal(f.view.isMusicType.value, true);
+    await f.view.fetchComments(true);
+  }
+  const missing = fixture(t, { type: undefined });
+  assert.equal(missing.view.type, 'music');
+  const nullType = fixture(t, { type: null });
+  assert.equal(nullType.view.type, 'music');
+  const arrayInvalid = fixture(t, { type: ['foo'] });
+  assert.equal(arrayInvalid.view.type, 'music');
+
+  for (const valid of ['music', 'playlist', 'album']) {
+    const f = fixture(t, { type: valid });
+    assert.equal(f.view.type, valid);
+    assert.equal(f.view.isMusicType.value, valid === 'music');
+  }
 });

@@ -7,6 +7,7 @@ import { runInNewContext } from 'node:vm';
 import { transformSync } from 'esbuild';
 
 const require = createRequire(import.meta.url);
+let backgroundShared = null;
 const load = (file, mocks, extras = {}) => {
   const module = { exports: {} };
   runInNewContext(
@@ -18,7 +19,15 @@ const load = (file, mocks, extras = {}) => {
       module,
       Buffer,
       process: { platform: 'win32' },
-      require: (id) => (id in mocks ? mocks[id] : require(id)),
+      require: (id) => {
+        if (id in mocks) return mocks[id];
+        // 播放页背景设置的共享纯函数模块：主进程外观快照校验会引用。
+        if (id === '../shared/lyricPageBackground') {
+          backgroundShared ??= load('../src/shared/lyricPageBackground.ts', {});
+          return backgroundShared;
+        }
+        return require(id);
+      },
       ...extras,
     },
   );
@@ -163,6 +172,7 @@ test('new main snapshot integration sanitizes and forwards state without an extr
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': {
       isCoverPreviewEnabled: () => true,
@@ -195,6 +205,7 @@ test('taskbar window receives the estimated-timings flag through the lyric snaps
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': { isCoverPreviewEnabled: () => true },
     './taskbarProgress': {},
@@ -246,6 +257,7 @@ test('hidden taskbar window receives no playback pushes and resumes with the lat
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': { isCoverPreviewEnabled: () => true },
     './taskbarProgress': {},
@@ -281,6 +293,7 @@ test('show full snapshot updates the incremental baseline and reload forces a fu
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': { isCoverPreviewEnabled: () => true },
     './taskbarProgress': {},
@@ -333,6 +346,7 @@ test('failed now-playing send does not advance the incremental baseline', () => 
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': { isCoverPreviewEnabled: () => true },
     './taskbarProgress': {},
@@ -365,6 +379,7 @@ test('main window reload resets the now-playing baseline without visibility bind
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': { isCoverPreviewEnabled: () => true },
     './taskbarProgress': {},
@@ -403,6 +418,7 @@ test('invalidated native window receives no playback pushes or visibility calls 
     './storage/settings': {},
     '../shared/nowPlaying': load('../src/shared/nowPlaying.ts', {}),
     '../shared/playback': load('../src/shared/playback.ts', {}),
+    '../shared/abLoop': load('../src/shared/abLoop.ts', {}),
     '../shared/opencc': load('../src/shared/opencc.ts', {}),
     './taskbarThumbnail': { isCoverPreviewEnabled: () => true },
     './taskbarProgress': {},

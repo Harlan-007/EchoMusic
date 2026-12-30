@@ -4,7 +4,6 @@ import { basename, extname, join } from 'path';
 import { pathToFileURL } from 'url';
 import {
   coerce as semverCoerce,
-  gt as semverGt,
   satisfies as semverSatisfies,
   valid as semverValid,
   validRange as semverValidRange,
@@ -34,6 +33,7 @@ import {
   clamp,
   normalizePluginId,
 } from './common';
+import { isMarketplaceVersionGreater } from './marketplaceCatalog';
 import { resolvePluginFile } from './path';
 
 const isRemoteImageSource = (source: string) =>
@@ -260,6 +260,12 @@ const validateManifestCapabilities = (manifest: EchoPluginManifest) => {
   if (capabilities.lyrics !== undefined && typeof capabilities.lyrics !== 'boolean') {
     return 'manifest.capabilities.lyrics 必须是布尔值';
   }
+  if (
+    capabilities.nativeTouchpad !== undefined &&
+    typeof capabilities.nativeTouchpad !== 'boolean'
+  ) {
+    return 'manifest.capabilities.nativeTouchpad 必须是布尔值';
+  }
   if (capabilities.process !== undefined && typeof capabilities.process !== 'boolean') {
     return 'manifest.capabilities.process 必须是布尔值';
   }
@@ -333,16 +339,6 @@ export const getEchoMusicCompatibility = (
     platformLabel,
     platformIncompatible,
   };
-};
-
-const getComparableVersion = (value: string) =>
-  semverValid(value) ?? semverCoerce(value)?.version ?? '';
-
-const isMarketplaceVersionGreater = (candidate: string, current: string) => {
-  const nextVersion = getComparableVersion(candidate);
-  const currentVersion = getComparableVersion(current);
-  if (nextVersion && currentVersion) return semverGt(nextVersion, currentVersion);
-  return candidate.localeCompare(current, undefined, { numeric: true, sensitivity: 'base' }) > 0;
 };
 
 /** 目录版本是否视为可更新：版本需更高，且清单与当前环境（主程序版本/平台）兼容 */

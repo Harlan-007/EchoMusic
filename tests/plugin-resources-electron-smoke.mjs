@@ -5,9 +5,9 @@ import { spawn } from 'node:child_process';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 const require = createRequire(import.meta.url);
-const directory = await fs.mkdtemp(
-  path.join(process.cwd(), '.planning', 'electron-resource-smoke-'),
-);
+const planningDirectory = path.join(process.cwd(), '.planning');
+await fs.mkdir(planningDirectory, { recursive: true });
+const directory = await fs.mkdtemp(path.join(planningDirectory, 'electron-resource-smoke-'));
 const entry = path.join(directory, 'smoke.cjs');
 const preload = path.join(directory, 'preload.cjs');
 const renderer = path.join(directory, 'renderer.js');
@@ -145,7 +145,7 @@ app.setPath('userData',path.join(root,'userdata'));
       name: 'smoke-fixture',
       setup(b) {
         b.onResolve({ filter: /^\.\.\/plugins$/ }, (args) =>
-          args.importer.endsWith('/ipc/pluginResources.ts')
+          args.importer.replaceAll('\\', '/').endsWith('/ipc/pluginResources.ts')
             ? { path: 'descriptor', namespace: 'fixture' }
             : undefined,
         );
@@ -155,12 +155,15 @@ app.setPath('userData',path.join(root,'userdata'));
           namespace: 'fixture',
         }));
         b.onLoad({ filter: /.*/, namespace: 'fixture' }, (args) => ({
+          resolveDir: process.cwd(),
           contents:
             args.path === 'logger'
               ? 'export const isDiagnosticModeActive=()=>false;export default {info(){},warn(){},error(){}};'
               : args.path === 'descriptor'
                 ? 'export const getPluginDescriptor=()=>globalThis.smokePlugin;export const isPluginAccessCurrent=p=>p===globalThis.smokePlugin&&p.enabled;export const onPluginAccessRevoked=fn=>{globalThis.smokeRevoke=fn;};'
-                : 'export const readAudioMetadata=async()=>({});',
+                : args.path === 'audio'
+                  ? "import{basename,extname}from'node:path';export const resolveAudioTitleAndArtist=(fileName,metadata)=>{const tagTitle=metadata?.title?.trim();const tagArtist=metadata?.artist?.trim();const baseName=basename(fileName,extname(fileName)).trim();if(tagTitle)return{title:tagTitle,artist:tagArtist||undefined};if(tagArtist)return{title:baseName,artist:tagArtist};const i=baseName.indexOf(' - ');if(i>0&&i<baseName.length-3)return{title:baseName.slice(i+3).trim(),artist:baseName.slice(0,i).trim()};return{title:baseName}};export const readAudioMetadata=async()=>({});"
+                  : 'export const readAudioMetadata=async()=>({});',
         }));
       },
     },
@@ -184,4 +187,5 @@ try {
   process.exitCode = exit ?? 1;
 } finally {
   await fs.rm(directory, { recursive: true, force: true });
+  await fs.rmdir(planningDirectory).catch(() => {});
 }

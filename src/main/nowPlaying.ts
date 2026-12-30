@@ -21,7 +21,12 @@ import { setTaskbarProgressEnabled } from './taskbarProgress';
 import { updateThumbarPlayback } from './thumbar';
 import { setMainAppSetting } from './storage/settings';
 import { buildPlaybackClockSnapshot } from '../shared/playback';
+import { normalizeAbLoopSnapshot } from '../shared/abLoop';
 import { normalizeLyricTextConversionMode } from '../shared/opencc';
+import {
+  normalizeLyricPageBackgroundFps,
+  normalizeLyricPageBackgroundStyle,
+} from '../shared/lyricPageBackground';
 
 let snapshot: NowPlayingSnapshot = {
   playback: null,
@@ -153,6 +158,7 @@ const sanitizePlayback = (payload: unknown): NowPlayingPlaybackPayload | null =>
   if (!trackId) return null;
   const playback: NowPlayingPlaybackPayload = {
     trackId,
+    albumAudioId: toOptionalString(payload.albumAudioId),
     lyricHash: String(payload.lyricHash || trackId),
     title: String(payload.title || '未知歌曲'),
     artist: String(payload.artist || '未知歌手'),
@@ -166,6 +172,7 @@ const sanitizePlayback = (payload: unknown): NowPlayingPlaybackPayload | null =>
     playbackRate: Math.max(0.1, toFiniteNumber(payload.playbackRate, 1)),
     updatedAt: toFiniteNumber(payload.updatedAt, Date.now()),
     seekTimestamp: Math.max(0, toFiniteNumber(payload.seekTimestamp)),
+    abLoop: normalizeAbLoopSnapshot(payload.abLoop),
   };
   const clock = isPlainRecord(payload.clock) ? payload.clock : {};
   playback.clock = buildPlaybackClockSnapshot({
@@ -181,6 +188,10 @@ const sanitizeLyric = (
   payload: Partial<NowPlayingLyricPayload> | undefined,
 ): NowPlayingLyricPayload => {
   if (!isPlainRecord(payload)) return snapshot.lyric;
+  const trackId =
+    payload.trackId === undefined
+      ? snapshot.lyric.trackId
+      : String(payload.trackId || '').trim() || null;
   const lines =
     payload.lines === undefined
       ? snapshot.lyric.lines
@@ -189,17 +200,25 @@ const sanitizeLyric = (
             .map(sanitizeLyricLine)
             .filter((line): line is LyricLinePayload => Boolean(line))
         : [];
+  // 静态兜底行与 lines 同进同退：渲染端只在行数组变化的那次快照里带它，
+  // 同曲目未携带时沿用上一条；曲目标识变化时清空，避免上一首的纯文本串到新歌。
+  const staticLines =
+    payload.staticLines === undefined
+      ? trackId === snapshot.lyric.trackId
+        ? (snapshot.lyric.staticLines ?? [])
+        : []
+      : Array.isArray(payload.staticLines)
+        ? payload.staticLines.map((line) => String(line ?? '')).filter((line) => line.trim() !== '')
+        : [];
   const mode = ['translation', 'romanization', 'both', 'none'].includes(String(payload.mode))
     ? (String(payload.mode) as NowPlayingLyricPayload['mode'])
     : snapshot.lyric.mode;
 
   return {
-    trackId:
-      payload.trackId === undefined
-        ? snapshot.lyric.trackId
-        : String(payload.trackId || '').trim() || null,
+    trackId,
     revision: Math.max(0, Math.round(toFiniteNumber(payload.revision, snapshot.lyric.revision))),
     lines,
+    staticLines,
     currentIndex: Math.round(toFiniteNumber(payload.currentIndex, snapshot.lyric.currentIndex)),
     timeOffset: Math.round(toFiniteNumber(payload.timeOffset, snapshot.lyric.timeOffset)),
     trackTimeOffset: Math.round(
@@ -229,6 +248,18 @@ const sanitizeLyric = (
         ? snapshot.lyric.hasRomanization
         : Boolean(payload.hasRomanization),
     mode,
+    snapToLyric:
+      payload.snapToLyric === undefined
+        ? Boolean(snapshot.lyric.snapToLyric)
+        : Boolean(payload.snapToLyric),
+    filterEnabled:
+      payload.filterEnabled === undefined
+        ? Boolean(snapshot.lyric.filterEnabled)
+        : Boolean(payload.filterEnabled),
+    filterPattern:
+      payload.filterPattern === undefined
+        ? String(snapshot.lyric.filterPattern ?? '')
+        : String(payload.filterPattern ?? ''),
     isLoading:
       payload.isLoading === undefined ? snapshot.lyric.isLoading : Boolean(payload.isLoading),
     tips: payload.tips === undefined ? snapshot.lyric.tips : String(payload.tips || ''),
@@ -379,6 +410,24 @@ export const syncNowPlayingSnapshot = (payload: NowPlayingSnapshotPatch) => {
             fontFamily: toOptionalString(payload.appearance.fontFamily),
             lyricsPageProvider: toOptionalString(payload.appearance.lyricsPageProvider),
             lyricViewMode: toOptionalString(payload.appearance.lyricViewMode),
+            lyricPageBackgroundStyle: normalizeLyricPageBackgroundStyle(
+              payload.appearance.lyricPageBackgroundStyle,
+            ),
+            lyricPageBackgroundFps:
+              typeof payload.appearance.lyricPageBackgroundFps === 'number'
+                ? normalizeLyricPageBackgroundFps(payload.appearance.lyricPageBackgroundFps)
+                : undefined,
+            ...(typeof payload.appearance.lyricPageBackgroundFreezeOnPause === 'boolean'
+              ? {
+                  lyricPageBackgroundFreezeOnPause:
+                    payload.appearance.lyricPageBackgroundFreezeOnPause,
+                }
+              : {}),
+            ...(typeof payload.appearance.lyricPageBackgroundBassPulse === 'boolean'
+              ? {
+                  lyricPageBackgroundBassPulse: payload.appearance.lyricPageBackgroundBassPulse,
+                }
+              : {}),
             // 没传就别占一个 false 键，否则主窗口快照会多出「用户没设置过」的字段。
             ...(typeof payload.appearance.portraitLyricCollapsed === 'boolean'
               ? { portraitLyricCollapsed: payload.appearance.portraitLyricCollapsed }

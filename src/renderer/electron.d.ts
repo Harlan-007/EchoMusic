@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../shared/audio';
 import type {
   PluginResourcesNativeApi,
   PluginResourceResult,
@@ -6,6 +7,7 @@ import type {
 } from '../shared/pluginFiles';
 import type { ApiServerStatus } from '../shared/apiServer';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
+import type { TouchpadFrame, TouchpadStatus, TouchpadSubscriptionHandle } from '../shared/touchpad';
 import type {
   AppInfoResult,
   StartupNetworkStatus,
@@ -64,6 +66,7 @@ import type {
 } from '../shared/audioSpectrum';
 import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
+import type { NetworkIdentityPermissionState } from '../shared/domainAffinity';
 import type {
   PluginBackupCreateResult,
   PluginBackupInspectResult,
@@ -90,7 +93,14 @@ import type {
 } from '../shared/recognize';
 import type { ShareCaptureRect, ShareTarget } from '../shared/share';
 import type { DiagnosticsMemorySnapshot } from '../shared/diagnostics';
-import type { CloudPickMode, CloudReadUploadFileDataResult } from '../shared/cloud';
+import type {
+  CloudPickFilesResult,
+  CloudPickMode,
+  CloudUploadCheckFileResult,
+  CloudUploadFileSnapshot,
+  CloudUploadReadPartResult,
+  CloudUploadScanResult,
+} from '../shared/cloud';
 import type { OpenccProfile } from '../shared/opencc';
 import type {
   PluginAssetSourceResult,
@@ -174,7 +184,9 @@ import type {
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryGroupKeyItem,
   StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -296,6 +308,11 @@ export interface IElectronAPI {
     copy: (text: string) => Promise<boolean>;
     readClipboard: () => Promise<string>;
     copyImageToClipboard: (dataUrl: string) => Promise<boolean>;
+    copyImageUrlToClipboard: (url: string) => Promise<boolean>;
+    copyCommentContentToClipboard: (payload: {
+      text: string;
+      imageUrl: string;
+    }) => Promise<boolean>;
     captureRectToClipboard: (rect: ShareCaptureRect) => Promise<boolean>;
     onOpen: (func: (target: ShareTarget) => void) => () => void;
   };
@@ -338,33 +355,29 @@ export interface IElectronAPI {
       params?: Record<string, any>;
       data?: any;
       headers?: Record<string, string>;
+      /** 可选：传入后可通过 api.cancel(requestId) 中止本次在途请求 */
+      requestId?: string;
     }) => Promise<{
       status: number;
       body: any;
       cookie?: string[];
       headers?: Record<string, string>;
     }>;
+    cancel: (requestId: string) => Promise<{ ok: boolean }>;
   };
   cloud: {
-    pickUploadFiles: (
-      mode: CloudPickMode,
-      multi?: boolean,
-    ) => Promise<{
-      canceled: boolean;
-      files: {
-        name: string;
-        path: string;
-        size: number;
-        extension: string;
-        modifiedAt: number;
-        title?: string;
-        artist?: string;
-        duration?: number;
-      }[];
-      errors?: string[];
-    }>;
-    readUploadFileData: (filePath: string) => Promise<CloudReadUploadFileDataResult>;
-    clearUploadFiles: () => Promise<{ ok: true }>;
+    pickUploadFiles: (mode: CloudPickMode, multi?: boolean) => Promise<CloudPickFilesResult>;
+    scanUploadFiles: (
+      paths: string[],
+      folder: boolean,
+      manual: boolean,
+      jobId: string,
+    ) => Promise<CloudUploadScanResult>;
+    cancelUploadScan: (jobId: string) => Promise<{ ok: boolean }>;
+    readUploadPart: (
+      request: CloudUploadFileSnapshot & { part: number },
+    ) => Promise<CloudUploadReadPartResult>;
+    checkUploadFile: (request: CloudUploadFileSnapshot) => Promise<CloudUploadCheckFileResult>;
   };
   tray: {
     syncPlayback: (payload: {
@@ -486,6 +499,10 @@ export interface IElectronAPI {
     update: (settings: Partial<LogSettings>) => Promise<LogSettings>;
   };
   network?: {
+    getIdentity: () => Promise<string | null>;
+    getIdentityPermission?: () => Promise<NetworkIdentityPermissionState>;
+    requestIdentityPermission?: () => Promise<NetworkIdentityPermissionState>;
+    openIdentityPermissionSettings?: () => Promise<boolean>;
     get: () => Promise<NetworkSettingsState>;
     update: (request: NetworkSettingsUpdateRequest) => Promise<NetworkSettingsState>;
   };
@@ -514,6 +531,13 @@ export interface IElectronAPI {
   };
   plugins?: {
     list: () => Promise<PluginListResult>;
+    touchpad: {
+      getStatus: (pluginId: string) => Promise<TouchpadStatus>;
+      subscribe: (
+        pluginId: string,
+        func: (frame: TouchpadFrame) => void,
+      ) => TouchpadSubscriptionHandle;
+    };
     backups: {
       create: (
         pluginId: string,
@@ -798,6 +822,9 @@ export interface IElectronAPI {
     getHistoryEntries: (
       payload?: StorageHistoryGetEntriesPayload,
     ) => Promise<StorageHistoryEntry[]>;
+    getHistoryGroupKeys: (
+      payload: StorageHistoryFindGroupKeysPayload,
+    ) => Promise<StorageHistoryGroupKeyItem[]>;
     recordHistoryPlay: (
       payload: StorageHistoryRecordPlayPayload,
     ) => Promise<StorageHistoryEntry | null>;
@@ -811,9 +838,7 @@ export interface IElectronAPI {
       payload: StorageHistoryRemoveEntriesPayload,
     ) => Promise<StorageResetResult>;
     clearHistory: (payload?: StorageHistoryAccountPayload) => Promise<StorageResetResult>;
-    adoptHistoryLegacy: (
-      payload: StorageHistoryAccountPayload,
-    ) => Promise<StorageResetResult>;
+    adoptHistoryLegacy: (payload: StorageHistoryAccountPayload) => Promise<StorageResetResult>;
     getKv: <T = unknown>(key: string) => Promise<T | null>;
     setKv: (key: string, value: unknown) => Promise<StorageResetResult>;
     deleteKv: (key: string) => Promise<StorageResetResult>;
@@ -844,13 +869,14 @@ export interface IElectronAPI {
     listTargets: () => Promise<
       Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -865,13 +891,14 @@ export interface IElectronAPI {
     refresh: () => Promise<
       Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -883,23 +910,29 @@ export interface IElectronAPI {
         paired?: boolean;
       }>
     >;
-    connect: (targetId: string, pin?: string) => Promise<{ ok: boolean; error?: string }>;
+    connect: (
+      targetId: string,
+      pin?: string,
+      initialMedia?: import('../shared/playbackOutput').OutputInitialMedia,
+    ) => Promise<{ ok: boolean; error?: string }>;
     disconnect: () => Promise<{
       snapshot?: {
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
       } | null;
       targets?: Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -912,16 +945,19 @@ export interface IElectronAPI {
       }>;
       diagnostics?: string;
       searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
     }>;
     setEnabled: (enabled: boolean) => Promise<{
       snapshot?: {
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
       } | null;
       diagnostics?: string;
       searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
     }>;
     setBrowsing: (open: boolean) => Promise<boolean>;
     setTrackMeta: (meta: {
@@ -935,21 +971,27 @@ export interface IElectronAPI {
     }) => Promise<void>;
     getSession: () => Promise<{
       snapshot?: {
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
+        targetId?: string | null;
         displayName: string;
         state: string;
         actualFormat: string | null;
-        capabilities?: { dsp?: boolean; relayed?: boolean };
+        capabilities?: {
+          dsp?: boolean;
+          relayed?: boolean;
+          seek?: 'by-time' | 'by-relative' | 'none';
+        };
       } | null;
       targets?: Array<{
         targetId: string;
-        protocol: 'local' | 'dlna' | 'airplay';
+        protocol: 'local' | 'dlna' | 'airplay' | 'xiaomi';
         displayName: string;
         location?: string;
         addresses?: string[];
         manufacturer?: string;
         manufacturerUrl?: string;
         modelName?: string;
+        hardware?: string;
         modelDescription?: string;
         modelNumber?: string;
         modelUrl?: string;
@@ -962,20 +1004,65 @@ export interface IElectronAPI {
       }>;
       diagnostics?: string;
       searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
     }>;
-    clearRecords: () => Promise<{ diagnostics?: string; searching?: boolean }>;
+    clearRecords: () => Promise<{
+      diagnostics?: string;
+      searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
+    }>;
+    xiaomiAuthStatus: () => Promise<import('../shared/xiaomiCast').XiaomiAuthStatus>;
+    xiaomiQrStart: () => Promise<import('../shared/xiaomiCast').XiaomiQrStartResult>;
+    xiaomiQrPoll: (sessionId: string) => Promise<import('../shared/xiaomiCast').XiaomiQrPollView>;
+    xiaomiQrCancel: (sessionId: string) => Promise<void>;
+    xiaomiLoginPassToken: (payload: {
+      userId?: string;
+      passToken: string;
+    }) => Promise<import('../shared/xiaomiCast').XiaomiLoginViewResult>;
+    xiaomiLogout: () => Promise<{
+      diagnostics?: string;
+      searching?: boolean;
+      xiaomiAuth?: import('../shared/xiaomiCast').XiaomiAuthStatus | null;
+    }>;
+    xiaomiGetPrefs: () => Promise<import('../shared/xiaomiCast').XiaomiCastPrefs>;
+    xiaomiSetPrefs: (
+      prefs: Partial<import('../shared/xiaomiCast').XiaomiCastPrefs>,
+    ) => Promise<import('../shared/xiaomiCast').XiaomiCastPrefs>;
     onEvent: (func: (event: { type: string; payload?: unknown }) => void) => () => void;
   };
   player: {
     getEmbeddedMetadata: (
       request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest,
     ) => Promise<import('../shared/embeddedMetadata').EmbeddedTrackMetadata | null>;
-    beginSourceChange: () => Promise<number>;
-    load: (url: string, requestId?: number) => Promise<{ seq: number; duration: number } | null>;
+    beginSourceChange: (lanes?: boolean) => Promise<number>;
+    loadLanes: (
+      urls: string[],
+      requestId?: number,
+      startPosition?: number,
+      options?: AudioLaneOptions,
+    ) => Promise<{ seq: number; duration: number } | null>;
+    /** 仅附加两路分轨；旧 bridge 可能没有接口，调用方必须保留原声降级。 */
+    attachLanes?: (
+      urls: string[],
+      requestId?: number,
+      options?: AudioLaneOptions,
+    ) => Promise<boolean>;
+    cancelLaneAttachment?: (requestId?: number) => Promise<void>;
+    replaceLane: (slot: number, url: string) => Promise<void>;
+    setStemBalance: (position: number) => Promise<void>;
+    setLaneVolume: (slot: number, volume: number) => Promise<void>;
+    laneVolume: (slot: number) => Promise<number | null>;
+    getLaneState: (slot: number) => Promise<import('../shared/audio').AudioLaneState | null>;
+    load: (
+      url: string,
+      requestId?: number,
+      startPosition?: number,
+    ) => Promise<{ seq: number; duration: number } | null>;
     loadMkvTrack: (
       url: string,
       trackId: number,
       requestId?: number,
+      startPosition?: number,
     ) => Promise<{ seq: number; duration: number } | null>;
     switchSource: (
       url: string,
@@ -988,6 +1075,9 @@ export interface IElectronAPI {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[] | null,
+      auxTrackIds?: number[] | null,
+      auxiliaryCandidateUrls?: string[][],
     ) => Promise<number | null>;
     clearPreparedNextSource: () => Promise<void>;
     commitPreparedNextSource: (transitionMs?: number) => Promise<boolean>;
@@ -1021,6 +1111,7 @@ export interface IElectronAPI {
       Array<{ name: string; description: string; isDefault?: boolean }>
     >;
     setNormalizationGain: (gainDb: number) => Promise<void>;
+    setOutputGainDb: (db: number) => Promise<void>;
     fade: (from: number, to: number, durationMs: number) => Promise<void>;
     cancelFade: () => Promise<void>;
     pauseWithFade: (savedVolume: number, durationMs: number) => Promise<void>;

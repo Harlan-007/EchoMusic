@@ -3,18 +3,38 @@
 // PlayerBar 根组件模板中，会让整个常驻 PlayerBar（三组按钮条 + 多个 Popover +
 // 底部抽屉）跟着做全量 render + VNode diff。把进度相关状态全部收敛到本组件内，
 // 高频更新只重渲染本组件。
-import { computed, ref } from 'vue';
+import { computed, ref, watch } from 'vue';
 import { SliderTrack, SliderRange, SliderThumb } from 'reka-ui';
 import SliderRoot from '@/components/ui/SliderRoot.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
 import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
+import AbLoopProgressOverlay from '@/components/player/AbLoopProgressOverlay.vue';
 import { usePlayerStore } from '@/stores/player';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
 import { useProgressPreview } from '@/composables/useProgressPreview';
+import { useLyricSeekSnap } from '@/composables/useLyricSeekSnap';
+import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 
+const props = withDefaults(
+  defineProps<{
+    /** 贴边进度条（AB 循环弹窗内）：隐藏两侧时间文本，仅保留滑块。 */
+    edgeToEdge?: boolean;
+    /** 弹窗预览：AB 循环未开启时也展示已打点的区间。 */
+    previewAbLoop?: boolean;
+  }>(),
+  {
+    edgeToEdge: false,
+    previewAbLoop: false,
+  },
+);
+const emit = defineEmits<{
+  (e: 'displayedMs', ms: number): void;
+}>();
+
 const player = usePlayerStore();
+const dragSeekSnap = useLyricSeekSnap(() => player.duration);
 
 const formatTime = (seconds: number) => {
   if (!seconds || Number.isNaN(seconds)) return '00:00';
@@ -35,28 +55,22 @@ const {
 } = useDeferredSeek({
   getCurrentTime: () => player.currentTime,
   seek: (time) => player.seek(time),
+  disabled: () => Boolean(player.seekDisabledReason),
 });
 
 const { isBusy: isProgressBusy, ariaLabel: progressAriaLabel } = usePlaybackProgressStatus(
   () => player.playbackProgressBusyReason,
 );
 
-const displayTime = computed(() =>
-  formatTime(
-    isDraggingSeek.value && pendingSeekTime.value !== null
-      ? pendingSeekTime.value
-      : player.currentTime,
-  ),
-);
-
 // hover 预览：指针位置实时换算时间与歌词
 const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
 const {
   anchorEl: progressPreviewAnchor,
-  hoverClientX: progressPreviewPointerX,
+  previewAnchorX: progressPreviewAnchorX,
   visible: isProgressPreviewVisible,
   previewTime: progressPreviewTime,
   previewPercent: progressPreviewPercent,
+  previewRow: progressPreviewRow,
   handlePointerEnter: handleProgressPointerEnter,
   handlePointerMove: handleProgressPointerMove,
   handlePointerLeave: handleProgressPointerLeave,
@@ -65,6 +79,33 @@ const {
   getDuration: () => player.duration,
   pendingSeekTime,
   isDragging: isDraggingSeek,
+  resolveSnap: dragSeekSnap.resolveSnap,
+});
+
+// 拖动中显示吸附后的预览时间（对齐 Next displayedMs 口径）；未拖动时保持真实播放进度。
+const displayedMs = computed(() =>
+  Math.round(
+    (isDraggingSeek.value && pendingSeekTime.value !== null
+      ? progressPreviewTime.value
+      : player.currentTime) * 1000,
+  ),
+);
+const displayTime = computed(() => formatTime(displayedMs.value / 1000));
+watch(displayedMs, (ms) => emit('displayedMs', ms), { immediate: true });
+
+// 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
+const {
+  sliderValue: progressSliderValue,
+  commit: handleSeekCommitWithSnap,
+  pointerUp: handleSeekPointerUp,
+} = useSnappedSeek({
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+  progressValue,
+  resolveSnap: dragSeekSnap.resolveSnap,
+  snapEnabled: dragSeekSnap.enabled,
+  handleCommit: handleSeekCommit,
+  handleEnd: handleSeekEnd,
 });
 </script>
 
@@ -80,12 +121,15 @@ const {
     </div>
     <template v-else>
       <span
+        v-if="!props.edgeToEdge"
         class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-right tabular-nums"
         >{{ displayTime }}</span
       >
       <SliderRoot
         ref="progressSliderRef"
-        :model-value="progressValue"
+        :model-value="progressSliderValue"
+        :disabled="Boolean(player.seekDisabledReason)"
+        :title="player.seekDisabledReason || undefined"
         :max="player.duration || 100"
         :step="0.1"
         :aria-busy="isProgressBusy"
@@ -94,8 +138,8 @@ const {
         :data-dragging="isDraggingSeek"
         @update:model-value="handleSeek"
         @pointerdown.capture="handleSeekStart"
-        @value-commit="handleSeekCommit"
-        @pointerup="handleSeekEnd"
+        @value-commit="handleSeekCommitWithSnap"
+        @pointerup="handleSeekPointerUp"
         @pointercancel="handleSeekCancel"
         @pointerenter="handleProgressPointerEnter"
         @pointermove="handleProgressPointerMove"
@@ -126,20 +170,27 @@ const {
           :aria-label="progressAriaLabel"
           :aria-valuetext="displayTime"
         />
+        <AbLoopProgressOverlay
+          :loop="player.abLoop"
+          :duration="player.duration"
+          :preview="props.previewAbLoop"
+        />
       </SliderRoot>
       <span
+        v-if="!props.edgeToEdge"
         class="text-[10px] font-medium text-text-secondary w-9 shrink-0 text-left tabular-nums"
         >{{ formatTime(player.duration) }}</span
       >
     </template>
     <!-- hover 预览：时间 + 命中的歌词行 -->
     <ProgressPreviewTooltip
-      :visible="isProgressPreviewVisible && !player.isLiveStream"
+      :visible="isProgressPreviewVisible && !player.isLiveStream && !player.seekDisabledReason"
       :anchor="progressPreviewAnchor"
       :percent="progressPreviewPercent"
-      :pointer-x="progressPreviewPointerX"
+      :pointer-x="progressPreviewAnchorX"
       :time="progressPreviewTime"
       :duration="player.duration"
+      :snapped-row="progressPreviewRow"
     />
   </div>
 </template>

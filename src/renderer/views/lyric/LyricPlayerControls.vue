@@ -15,7 +15,10 @@ import { usePlayerControls } from '@/composables/usePlayerControls';
 import { useDeferredSeek } from '@/composables/useDeferredSeek';
 import { usePlaybackProgressStatus } from '@/composables/usePlaybackProgressStatus';
 import { useProgressPreview } from '@/composables/useProgressPreview';
+import { useLyricSeekSnap } from '@/composables/useLyricSeekSnap';
+import { useSnappedSeek } from '@/composables/useSnappedSeek';
 import ProgressPreviewTooltip from '@/components/player/ProgressPreviewTooltip.vue';
+import AbLoopProgressOverlay from '@/components/player/AbLoopProgressOverlay.vue';
 import LiveStatusDot from '@/components/player/LiveStatusDot.vue';
 import { useSettingStore } from '@/stores/setting';
 import { useOverlayToggles } from '@/composables/useOverlayToggles';
@@ -32,6 +35,7 @@ import PlayModePopover from '@/components/player/PlayModePopover.vue';
 import SleepTimerPopover from '@/components/player/SleepTimerPopover.vue';
 import QualityPopover from '@/components/player/QualityPopover.vue';
 import EffectPopover from '@/components/player/EffectPopover.vue';
+import AbLoopPopover from '@/components/player/AbLoopPopover.vue';
 import VolumePopover from '@/components/player/VolumePopover.vue';
 import CastPopover from '@/components/player/CastPopover.vue';
 import ProgressBusyOverlay from '@/components/player/ProgressBusyOverlay.vue';
@@ -65,6 +69,7 @@ import {
   iconMoon,
   iconSpeedometer,
   iconSlidersHorizontal,
+  iconRepeat,
   iconCast,
   iconBrandYoutube,
 } from '@/icons';
@@ -100,6 +105,7 @@ const {
   canShareCurrentTrack,
   handleShareCurrentTrack,
 } = usePlayerControls();
+const dragSeekSnap = useLyricSeekSnap(() => playerStore.duration);
 
 const lyricBarRef = ref<HTMLElement | null>(null);
 const leftActionsRef = ref<HTMLElement | null>(null);
@@ -126,16 +132,18 @@ const {
 } = useDeferredSeek({
   getCurrentTime: () => playerStore.currentTime,
   seek: (time) => playerStore.seek(time),
+  disabled: () => Boolean(playerStore.seekDisabledReason),
 });
 
 // hover 预览：指针位置实时换算时间与歌词（拖动时跟随待提交的 seek 目标）
 const progressSliderRef = ref<InstanceType<typeof SliderRoot> | null>(null);
 const {
   anchorEl: progressPreviewAnchor,
-  hoverClientX: progressPreviewPointerX,
+  previewAnchorX: progressPreviewAnchorX,
   visible: isProgressPreviewVisible,
   previewTime: progressPreviewTime,
   previewPercent: progressPreviewPercent,
+  previewRow: progressPreviewRow,
   handlePointerEnter: handleProgressPointerEnter,
   handlePointerMove: handleProgressPointerMove,
   handlePointerLeave: handleProgressPointerLeave,
@@ -144,6 +152,22 @@ const {
   getDuration: () => playerStore.duration,
   pendingSeekTime,
   isDragging: isDraggingSeek,
+  resolveSnap: dragSeekSnap.resolveSnap,
+});
+
+// 拖动且命中歌词句首时，滑块的已播填充与拇指一起吸附到目标句首（与 Next 的 horizontalPosition 一致）。
+const {
+  sliderValue: progressSliderValue,
+  commit: handleSeekCommitWithSnap,
+  pointerUp: handleSeekPointerUp,
+} = useSnappedSeek({
+  pendingSeekTime,
+  isDragging: isDraggingSeek,
+  progressValue,
+  resolveSnap: dragSeekSnap.resolveSnap,
+  snapEnabled: dragSeekSnap.enabled,
+  handleCommit: handleSeekCommit,
+  handleEnd: handleSeekEnd,
 });
 
 const handleCopySongInfo = async () => {
@@ -393,6 +417,22 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     onClick: () => {},
   },
   {
+    id: 'ab-loop',
+    title: 'AB 循环',
+    icon: iconRepeat as IconifyIcon,
+    component: 'ab-loop',
+    trigger: 'click',
+    defaultPlacement: 'more',
+    order: 45,
+    visible: true,
+    active: playerStore.abLoop.enabled,
+    disabled: !playerStore.abLoop.available,
+    badge: playerStore.abLoop.enabled ? 'ON' : 'OFF',
+    badgeTitle: 'AB 循环',
+    badgeDefaultVisible: true,
+    onClick: () => {},
+  },
+  {
     id: 'desktop-lyric',
     title: '桌面歌词',
     icon: iconTypography as IconifyIcon,
@@ -413,8 +453,8 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     tooltip: overlayToggles.wallpaperHint.value,
     defaultPlacement: 'right',
     order: 51,
-    // 桌面壁纸只有 Windows 原生模块支持；其它平台不显示这个按钮。
-    visible: overlayToggles.supported,
+    // 桌面壁纸在 Windows / macOS / Linux X11 可用；主进程状态会校正平台能力。
+    visible: overlayToggles.wallpaperSupported.value,
     active: overlayToggles.wallpaperEnabled.value,
     badge: overlayToggles.wallpaperEnabled.value ? 'ON' : 'OFF',
     badgeTitle: '动态歌词壁纸',
@@ -428,7 +468,7 @@ const playerBarActions = computed<PlayerBarAction[]>(() => [
     tooltip: overlayToggles.taskbarEnabled.value ? '关闭任务栏歌词' : '开启任务栏歌词',
     defaultPlacement: 'right',
     order: 52,
-    visible: overlayToggles.supported,
+    visible: overlayToggles.taskbarSupported,
     active: overlayToggles.taskbarEnabled.value,
     badge: overlayToggles.taskbarEnabled.value ? 'ON' : 'OFF',
     badgeTitle: '任务栏歌词',
@@ -524,7 +564,9 @@ useResizeObserver(
       <SliderRoot
         v-else
         ref="progressSliderRef"
-        :model-value="progressValue"
+        :model-value="progressSliderValue"
+        :disabled="Boolean(playerStore.seekDisabledReason)"
+        :title="playerStore.seekDisabledReason || undefined"
         :max="playerStore.duration || 100"
         :step="0.1"
         :aria-busy="isProgressBusy"
@@ -533,8 +575,8 @@ useResizeObserver(
         :data-dragging="isDraggingSeek"
         @update:model-value="handleSeek"
         @pointerdown.capture="handleSeekStart"
-        @value-commit="handleSeekCommit"
-        @pointerup="handleSeekEnd"
+        @value-commit="handleSeekCommitWithSnap"
+        @pointerup="handleSeekPointerUp"
         @pointercancel="handleSeekCancel"
         @pointerenter="handleProgressPointerEnter"
         @pointermove="handleProgressPointerMove"
@@ -564,15 +606,19 @@ useResizeObserver(
           </SliderRange>
         </SliderTrack>
         <SliderThumb class="echo-slider-thumb" :aria-label="progressAriaLabel" />
+        <AbLoopProgressOverlay :loop="playerStore.abLoop" :duration="playerStore.duration" />
       </SliderRoot>
       <!-- hover 预览：时间 + 命中的歌词行 -->
       <ProgressPreviewTooltip
-        :visible="isProgressPreviewVisible && !playerStore.isLiveStream"
+        :visible="
+          isProgressPreviewVisible && !playerStore.isLiveStream && !playerStore.seekDisabledReason
+        "
         :anchor="progressPreviewAnchor"
         :percent="progressPreviewPercent"
-        :pointer-x="progressPreviewPointerX"
+        :pointer-x="progressPreviewAnchorX"
         :time="progressPreviewTime"
         :duration="playerStore.duration"
+        :snapped-row="progressPreviewRow"
       />
     </div>
     <!-- 主控制区域 -->
@@ -601,6 +647,10 @@ useResizeObserver(
               <SpeedPopover v-else-if="item.component === 'speed'" />
               <QualityPopover v-else-if="item.component === 'quality'" />
               <EffectPopover v-else-if="item.component === 'effect'" />
+              <AbLoopPopover
+                v-else-if="item.component === 'ab-loop'"
+                :show-badge="Boolean(item.visibleBadge)"
+              />
               <CastPopover
                 v-else-if="item.component === 'cast'"
                 variant="lyric"
@@ -647,6 +697,10 @@ useResizeObserver(
             <SpeedPopover v-else-if="item.component === 'speed'" />
             <QualityPopover v-else-if="item.component === 'quality'" />
             <EffectPopover v-else-if="item.component === 'effect'" />
+            <AbLoopPopover
+              v-else-if="item.component === 'ab-loop'"
+              :show-badge="Boolean(item.visibleBadge)"
+            />
             <CastPopover
               v-else-if="item.component === 'cast'"
               variant="lyric"
@@ -709,6 +763,10 @@ useResizeObserver(
           <SpeedPopover v-else-if="item.component === 'speed'" />
           <QualityPopover v-else-if="item.component === 'quality'" />
           <EffectPopover v-else-if="item.component === 'effect'" />
+          <AbLoopPopover
+            v-else-if="item.component === 'ab-loop'"
+            :show-badge="Boolean(item.visibleBadge)"
+          />
           <CastPopover
             v-else-if="item.component === 'cast'"
             variant="lyric"

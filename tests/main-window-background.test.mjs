@@ -20,6 +20,9 @@ const compiled = {
   app: compile('../src/shared/app.ts'),
   zoom: compile('../src/shared/windowZoom.ts'),
   startup: compile('../src/main/window/startup.ts'),
+  sharedDailyTime: compile('../src/shared/dailyTime.ts'),
+  sharedDailyLaunch: compile('../src/shared/dailyLaunch.ts'),
+  dailyLaunch: compile('../src/main/dailyLaunch.ts'),
 };
 const noop = () => {};
 
@@ -31,10 +34,17 @@ async function setup({
   startMinimized = false,
   isMaximized = false,
   finishStartup = true,
+  isPackaged = false,
+  autoLaunch = false,
 } = {}) {
   const events = [];
   const timers = new Map();
   const listeners = new Map();
+  const handlers = new Map();
+  const loginItemCalls = [];
+  const childProcessCalls = [];
+  const scheduledQuits = [];
+  let failChildProcessRemaining = 0;
   let timerId = 0;
   let activeMode = 'main';
   let quitCalls = 0;
@@ -50,9 +60,14 @@ async function setup({
     windowState: { width: 1150, height: 750, isMaximized },
     windowZoomLevel: 0,
     startMinimized,
+    autoLaunch,
   };
   const app = Object.assign(new EventEmitter(), {
-    setLoginItemSettings: noop,
+    isPackaged,
+    setLoginItemSettings: (options) => {
+      // 跨 vm 传入的对象原型不同，复制成宿主对象后再断言
+      loginItemCalls.push({ ...options, ...(options.args ? { args: [...options.args] } : {}) });
+    },
     focus: noop,
     quit() {
       quitCalls++;
@@ -147,7 +162,17 @@ async function setup({
   const mocks = {
     '../windowBackgroundThrottling': throttling,
     './windowBackgroundThrottling': throttling,
-    'node:os': { release: () => '25.0.0' },
+    'node:os': { release: () => '25.0.0', userInfo: () => ({ username: 'tester' }) },
+    'node:child_process': {
+      execFile: (file, args, options, callback) => {
+        childProcessCalls.push({ file, args: [...args], options });
+        if (failChildProcessRemaining > 0) {
+          if (Number.isFinite(failChildProcessRemaining)) failChildProcessRemaining -= 1;
+          callback(new Error('simulated scheduled task failure'), '', 'Access denied');
+        } else callback(null, '', '');
+      },
+    },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -198,7 +223,7 @@ async function setup({
     '../ipc/registry': {
       ipcRegistry: {
         registerListener: (name, listener) => listeners.set(name, listener),
-        registerHandler: noop,
+        registerHandler: (name, handler) => handlers.set(name, handler),
       },
     },
     '../appIcons': { applyWindowAppIcon: noop, resolveWindowIconPath: () => '' },
@@ -224,13 +249,14 @@ async function setup({
     './macComposition': { applyMacWindowBackground: noop },
     './hyprlandBackground': {},
     './zoom': { installWindowZoom: () => ({}), registerWindowZoomHandlers: noop },
-    './logger': { warn: noop },
+    './logger': { warn: noop, info: noop, error: noop, debug: noop },
   };
   const evaluate = (code) => {
     const module = { exports: {} };
     runInNewContext(code, {
       module,
       process: { platform, env: {} },
+      Buffer,
       __dirname: '/test/window',
       setTimeout: (callback) => {
         const id = ++timerId;
@@ -247,6 +273,23 @@ async function setup({
     return module.exports;
   };
   mocks['../../shared/app'] = evaluate(compiled.app);
+  mocks['./storage/settings'] = mocks['../storage/settings'];
+  mocks['../shared/system'] = mocks['../../shared/system'];
+  mocks['../../shared/dailyTime'] = evaluate(compiled.sharedDailyTime);
+  mocks['./dailyTime.ts'] = evaluate(compiled.sharedDailyTime);
+  mocks['../shared/dailyLaunch'] = evaluate(compiled.sharedDailyLaunch);
+  mocks['../../shared/dailyQuit'] = {
+    normalizeDailyQuitSettings: (value) => ({
+      enabled: Boolean(value?.enabled),
+      time: value?.time || '22:00',
+    }),
+  };
+  mocks['../dailyQuit'] = {
+    scheduleDailyQuit: (value) => {
+      scheduledQuits.push({ ...value });
+    },
+  };
+  mocks['../dailyLaunch'] = evaluate(compiled.dailyLaunch);
   mocks['./chrome'] = evaluate(compiled.chrome);
   mocks['../../shared/windowZoom'] = evaluate(compiled.zoom);
   mocks['./startup'] = evaluate(compiled.startup);
@@ -256,6 +299,7 @@ async function setup({
   const api = evaluate(compiled.window);
   api.registerMainWindowPreferenceHandlers();
   const win = await api.createWindow();
+  await new Promise(setImmediate);
   const mounted = () =>
     mocks.electron.ipcMain.emit('main-window:page-mounted', {
       sender: win.webContents,
@@ -274,7 +318,18 @@ async function setup({
     background,
     fullscreen,
     saved,
+    loginItemCalls,
+    childProcessCalls,
+    scheduledQuits,
+    handlers,
     mounted,
+    setFailChildProcess(value) {
+      failChildProcessRemaining = value === true ? Number.POSITIVE_INFINITY : Number(value) || 0;
+    },
+    async setAutoLaunch(value) {
+      listeners.get('update-auto-launch')({}, value);
+      await new Promise(setImmediate);
+    },
     statePersistenceEnabled: () => stateOptions.enabled(),
     get quitCalls() {
       return quitCalls;
@@ -306,6 +361,10 @@ async function setup({
     },
     setBehavior(value, options = { hideDockInBackground, hideMenuBarInBackground }) {
       listeners.get('update-close-behavior')({}, value, options);
+    },
+    nativeTheme: mocks.electron.nativeTheme,
+    setTheme(value, sender = win.webContents) {
+      listeners.get('update-theme')({ sender }, value);
     },
   };
 }
@@ -591,7 +650,17 @@ test('plugin host show-on-top explicitly raises and waits for main window presen
   const win = { isDestroyed: () => false };
   const modules = {
     electron: {},
-    'node:os': { release: () => '25.0.0' },
+    'node:os': { release: () => '25.0.0', userInfo: () => ({ username: 'tester' }) },
+    'node:child_process': {
+      execFile: (file, args, options, callback) => {
+        childProcessCalls.push({ file, args: [...args], options });
+        if (failChildProcessRemaining > 0) {
+          if (Number.isFinite(failChildProcessRemaining)) failChildProcessRemaining -= 1;
+          callback(new Error('simulated scheduled task failure'), '', 'Access denied');
+        } else callback(null, '', '');
+      },
+    },
+    '../../shared/system': { AUTO_START_ARG: '--autostart' },
     // 窗口模块开始读 devtools 调试端口配置，测试里给默认值即可。
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -800,4 +869,108 @@ test('closing during startup cancels automatic presentation and a pending restor
   await restoring;
   assert.equal(e.win.isVisible(), false);
   assert.equal(e.events.includes('window:show'), false);
+});
+
+test('packaged Windows login item uses --autostart on startup sync and update-auto-launch', async () => {
+  const e = await setup({ platform: 'win32', isPackaged: true, autoLaunch: true });
+  assert.deepEqual(e.loginItemCalls, [{ openAtLogin: true, args: ['--autostart'] }]);
+
+  await e.setAutoLaunch(false);
+  assert.equal(e.saved.autoLaunch, false);
+  assert.deepEqual(e.loginItemCalls, [
+    { openAtLogin: true, args: ['--autostart'] },
+    { openAtLogin: false, args: ['--autostart'] },
+  ]);
+
+  await e.setAutoLaunch(true);
+  assert.equal(e.saved.autoLaunch, true);
+  assert.deepEqual(e.loginItemCalls[2], {
+    openAtLogin: true,
+    args: ['--autostart'],
+  });
+});
+
+test('a restored daily-launch setting is read fresh by the next auto-launch update (no stale cache)', async () => {
+  const e = await setup({ platform: 'win32', isPackaged: true, autoLaunch: true });
+  e.loginItemCalls.length = 0;
+  e.childProcessCalls.length = 0;
+
+  // 与备份恢复后的状态一致：设置已写入统一存储，窗口模块没有收到额外通知。
+  e.saved.dailyLaunch = { enabled: true, time: '07:30' };
+  await e.setAutoLaunch(false);
+
+  assert.equal(e.saved.autoLaunch, false);
+  const taskSync = e.childProcessCalls.at(-1);
+  assert.ok(taskSync, '应重新注册计划任务');
+  assert.equal(taskSync.options.env.ECHOMUSIC_DAILY_TIME, '07:30');
+  assert.equal(taskSync.options.env.ECHOMUSIC_DAILY_LOGON, '0');
+  assert.deepEqual(e.loginItemCalls.at(-1), { openAtLogin: false, args: ['--autostart'] });
+});
+
+test('daily-launch update rolls back persisted settings and reapplies the previous system state on failure', async () => {
+  const e = await setup({ platform: 'win32', isPackaged: true, autoLaunch: false });
+  const update = e.handlers.get('daily-launch:update');
+  assert.ok(update, '应注册 daily-launch:update handler');
+  e.loginItemCalls.length = 0;
+  e.childProcessCalls.length = 0;
+
+  e.setFailChildProcess(1);
+  const failed = await update({ sender: e.win.webContents }, { enabled: true, time: '07:30' });
+
+  const plain = (value) => JSON.parse(JSON.stringify(value));
+  assert.equal(failed.ok, false);
+  assert.match(failed.error, /simulated scheduled task failure|Access denied/);
+  assert.deepEqual(plain(failed.settings), { enabled: false, time: '08:00' });
+  assert.deepEqual(plain(e.saved.dailyLaunch), { enabled: false, time: '08:00' });
+  assert.equal(e.saved.autoLaunch, false);
+  assert.equal(e.childProcessCalls.length, 2, '一次失败的注册 + 一次恢复旧状态的注销');
+  assert.equal(e.childProcessCalls[1].options.env.ECHOMUSIC_DAILY_TASK, 'EchoMusic-DailyLaunch');
+  assert.equal(
+    e.childProcessCalls[1].options.env.ECHOMUSIC_DAILY_EXE,
+    undefined,
+    '回滚时应回到注销任务脚本',
+  );
+  assert.deepEqual(e.loginItemCalls.at(-1), { openAtLogin: false, args: ['--autostart'] });
+
+  await e.setAutoLaunch(false);
+  e.setFailChildProcess(0);
+  e.loginItemCalls.length = 0;
+  const succeeded = await update({ sender: e.win.webContents }, { enabled: true, time: '07:30' });
+  assert.equal(succeeded.ok, true);
+  assert.deepEqual(plain(succeeded.settings), { enabled: true, time: '07:30' });
+  assert.deepEqual(plain(e.saved.dailyLaunch), { enabled: true, time: '07:30' });
+  assert.equal(e.childProcessCalls.at(-1).options.env.ECHOMUSIC_DAILY_LOGON, '0');
+});
+
+test('packaged macOS login item is registered without the Windows-only argument', async () => {
+  const e = await setup({ platform: 'darwin', isPackaged: true, autoLaunch: true });
+  assert.deepEqual(e.loginItemCalls, [{ openAtLogin: true }]);
+
+  await e.setAutoLaunch(false);
+  assert.equal(e.saved.autoLaunch, false);
+  assert.deepEqual(e.loginItemCalls, [{ openAtLogin: true }, { openAtLogin: false }]);
+});
+
+test('unpackaged Windows dev run persists auto-launch preference without registering login items', async () => {
+  const e = await setup({ platform: 'win32', isPackaged: false, autoLaunch: true });
+  assert.deepEqual(e.loginItemCalls, []);
+
+  await e.setAutoLaunch(false);
+  assert.equal(e.saved.autoLaunch, false);
+  assert.deepEqual(e.loginItemCalls, []);
+});
+
+test('update-theme 只接受主窗口的主题来源，镜像窗口的回发被忽略', async () => {
+  const e = await setup();
+  assert.equal(e.nativeTheme.themeSource, 'system');
+
+  e.setTheme('dark');
+  assert.equal(e.nativeTheme.themeSource, 'dark');
+  assert.equal(e.saved.theme, 'dark');
+
+  // 壁纸等只读镜像窗口的主题判定可能滞后，接受它会把 nativeTheme 改回旧模式，
+  // 主窗口随即再广播一次，表现为全窗口深浅色持续来回切换。
+  e.setTheme('light', { description: 'wallpaper-window' });
+  assert.equal(e.nativeTheme.themeSource, 'dark', '非主窗口不得改写主题来源');
+  assert.equal(e.saved.theme, 'dark');
 });

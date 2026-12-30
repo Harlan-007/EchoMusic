@@ -6,8 +6,11 @@ import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 import * as playback from '../src/shared/playback.ts';
 import * as loudness from '../src/shared/loudness.ts';
+import * as audio from '../src/shared/audio.ts';
 import * as nowPlaying from '../src/shared/nowPlaying.ts';
 import * as opencc from '../src/shared/opencc.ts';
+import * as lyricPageBackground from '../src/shared/lyricPageBackground.ts';
+import * as abLoop from '../src/shared/abLoop.ts';
 import { createLyricTimeline } from '../src/renderer/composables/useLyricTimeline.ts';
 
 const require = createRequire(import.meta.url);
@@ -208,6 +211,7 @@ const engineFixture = () => {
     {
       './logger': logger,
       '../../shared/loudness': loudness,
+      '../../shared/audio': audio,
       '../../shared/playback': playback,
     },
     { electron: { player: api } },
@@ -255,6 +259,8 @@ test('plugin snapshot transport preserves source clock and seek identity', () =>
     electron: { BrowserWindow: { getAllWindows: () => [] } },
     '../shared/nowPlaying': nowPlaying,
     '../shared/playback': playback,
+    '../shared/abLoop': abLoop,
+    '../shared/lyricPageBackground': lyricPageBackground,
     './window': { getMainWindow: () => null },
     './taskbarThumbnail': {
       isCoverPreviewEnabled: () => false,
@@ -429,6 +435,9 @@ const storeProgressFixture = () => {
     matchesPendingSeekTarget: playback.matchesPendingSeekTarget,
     isCurrentNativePlaybackContext: () => true,
     getPlaybackHasFailed: () => false,
+    getPlaybackIsPlaying: () => true,
+    recordDomainAffinitySuccess: async () => {},
+    settingStore: { domainAffinityEnabled: true },
     listeningTimeManager: { tick() {} },
     localListenHistory: { tick() {}, flush() {}, resetPosition() {}, stop() {} },
     playbackManager: { prepareGaplessNext() {} },
@@ -530,4 +539,56 @@ test('small clock corrections are applied even below the former 300ms tolerance'
   assert.equal(timeline.getPlaybackMs(sample), 10_180);
   timeline.sync({ ...sample });
   assert.equal(timeline.getPlaybackMs(sample), 10_180, 'resends do not compensate twice');
+});
+
+// 直接执行 player.ts 中真实的 durationChange 回调，验证非正时长护栏。
+const storeDurationFixture = (initial) => {
+  const source = readFileSync(new URL('../src/renderer/stores/player.ts', import.meta.url), 'utf8');
+  const start = source.indexOf('        durationChange: (duration) => {');
+  const end = source.indexOf('        seekStateChange:', start);
+  assert.ok(start >= 0 && end > start);
+  const state = {
+    awaitingTrackLoad: false,
+    stallRecovering: false,
+    duration: 180,
+    currentTrackSnapshot: { duration: 180 },
+    ...initial,
+  };
+  const lyricStore = { lyricSyncWarning: false };
+  let mediaSyncs = 0;
+  const mocks = {
+    state,
+    lyricStore,
+    engine: {
+      updateMediaPlaybackState: () => {
+        mediaSyncs += 1;
+      },
+    },
+    buildMediaState: () => ({}),
+  };
+  const code = transformSync(`return ({ events: { ${source.slice(start, end)} } }).events;`, {
+    loader: 'ts',
+  }).code;
+  const durationChange = new Function(...Object.keys(mocks), code)(
+    ...Object.values(mocks),
+  ).durationChange;
+  return { state, lyricStore, durationChange, getMediaSyncs: () => mediaSyncs };
+};
+
+test('durationChange ignores non-positive durations once a known positive duration exists', () => {
+  const f = storeDurationFixture();
+  f.durationChange(0);
+  assert.equal(f.state.duration, 180);
+  f.durationChange(-5);
+  assert.equal(f.state.duration, 180);
+  assert.equal(f.getMediaSyncs(), 0);
+
+  // 有效正时长正常更新；已知时长未知或为 0 时仍允许回报写入。
+  f.durationChange(182);
+  assert.equal(f.state.duration, 182);
+  const empty = storeDurationFixture({ duration: 0 });
+  empty.durationChange(0);
+  assert.equal(empty.state.duration, 0);
+  empty.durationChange(120);
+  assert.equal(empty.state.duration, 120);
 });

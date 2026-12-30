@@ -160,6 +160,7 @@ sudo apt-get install -y build-essential pkg-config clang libclang-dev \
    | `native/echo-opencc`           | 歌词简繁转换               | macOS / Windows / Linux         |
    | `native/echo-upnp`             | DLNA / UPnP 设备控制       | macOS / Windows / Linux         |
    | `native/echo-airplay`          | AirPlay 设备发现与音频发送 | macOS / Windows / Linux         |
+   | `native/echo-xiaomi-cast`      | 小米音箱云端投放与登录控制 | macOS / Windows / Linux         |
    | `native/echo-platform-adaptor` | 系统窗口、任务栏等平台适配 | macOS / Windows；Linux 无需构建 |
 
    以下命令均从仓库根目录执行，逐个安装模块的构建依赖并运行其 `build` 脚本（`napi build --release --no-const-enum`），遇到错误即停止。
@@ -169,7 +170,7 @@ sudo apt-get install -y build-essential pkg-config clang libclang-dev \
    ```bash
    bash <<'BASH'
    set -e
-   addons=(echo-audio-player echo-audio-capture echo-media-controls echo-sqlite-store echo-opencc echo-upnp echo-airplay)
+   addons=(echo-audio-player echo-audio-capture echo-media-controls echo-sqlite-store echo-opencc echo-upnp echo-airplay echo-xiaomi-cast)
    if [[ "$(uname -s)" == "Darwin" ]]; then
      addons+=(echo-platform-adaptor)
    fi
@@ -186,7 +187,7 @@ sudo apt-get install -y build-essential pkg-config clang libclang-dev \
    **Windows（PowerShell）：**
 
    ```powershell
-   $addons = @("echo-audio-player", "echo-audio-capture", "echo-media-controls", "echo-sqlite-store", "echo-opencc", "echo-upnp", "echo-airplay", "echo-platform-adaptor")
+   $addons = @("echo-audio-player", "echo-audio-capture", "echo-media-controls", "echo-sqlite-store", "echo-opencc", "echo-upnp", "echo-airplay", "echo-xiaomi-cast", "echo-platform-adaptor")
    foreach ($addon in $addons) {
      Push-Location "native/$addon"
      try {
@@ -205,7 +206,7 @@ sudo apt-get install -y build-essential pkg-config clang libclang-dev \
    **检查产物（在仓库根目录执行，适用于三平台）：**
 
    ```bash
-   node -e 'const fs = require("node:fs"); const addons = ["echo-audio-player", "echo-audio-capture", "echo-media-controls", "echo-sqlite-store", "echo-opencc", "echo-upnp", "echo-airplay"]; if (process.platform === "darwin" || process.platform === "win32") addons.push("echo-platform-adaptor"); for (const name of addons) { const file = "native/" + name + "/" + name + ".node"; if (!fs.existsSync(file)) throw new Error("缺少产物: " + file); console.log(file); } console.log("当前 Node 平台/架构:", process.platform, process.arch);'
+   node -e 'const fs = require("node:fs"); const addons = ["echo-audio-player", "echo-audio-capture", "echo-media-controls", "echo-sqlite-store", "echo-opencc", "echo-upnp", "echo-airplay", "echo-xiaomi-cast"]; if (process.platform === "darwin" || process.platform === "win32") addons.push("echo-platform-adaptor"); for (const name of addons) { const file = "native/" + name + "/" + name + ".node"; if (!fs.existsSync(file)) throw new Error("缺少产物: " + file); console.log(file); } console.log("当前 Node 平台/架构:", process.platform, process.arch);'
    ```
 
    此检查只确认文件存在。所有 `.node` 的平台和架构还必须与运行的 Electron 或打包目标一致：x64 与 arm64 产物不能混用。通常在目标平台、目标架构的环境中构建；交叉编译时，需先准备目标工具链、SDK 和 `rustup target add <target>`，再在**每个模块目录**运行 `npx napi build --release --no-const-enum --target <target>`，打包时选择相同架构。可参考 [CI 构建矩阵](.github/workflows/build.yml)。
@@ -258,7 +259,7 @@ EchoMusic 支持在线插件源和本地插件，可以扩展页面、音源、�
 
 ### 桌面集成
 
-任务栏歌词与动态歌词壁纸都要把窗口挂进 Explorer 自己的窗口树，因此踩到的是同一类坑：
+任务栏歌词与 Windows 下的动态歌词壁纸都要把窗口挂进 Explorer 自己的窗口树，因此踩到的是同一类坑：
 
 - [任务栏子窗口踩坑记录](docs/taskbar-child-window-pitfalls.md)
 - [壁纸帧率与歌词接管契约](docs/wallpaper-frame-contract.md)
@@ -330,7 +331,7 @@ xattr -cr /Applications/EchoMusic.app && codesign --force --deep --sign - /Appli
 本项目的设计与交互受到以下开源项目的启发：
 
 - [SPlayer](https://github.com/imsyy/SPlayer) - 一个简约的音乐播放器
-- [SPlayer-Next](https://github.com/SPlayer-Dev/SPlayer-Next) - 一个简约的音乐播放器
+- [SPlayer-Next](https://github.com/SPlayer-Dev/SPlayer-Next) - 一个简约的音乐播放器；播放页动态背景的设置方式参考了该项目
 - [MoeKoeMusic](https://github.com/MoeKoeMusic/MoeKoeMusic) - 一款开源简洁高颜值的酷狗第三方客户端
 
 ## 📄 免责声明

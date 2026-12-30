@@ -29,7 +29,10 @@ const stubs = {
   '@/stores/theme': 'export const useThemeStore = () => fixture.theme;',
   '@/composables/usePlayerControls': 'export const usePlayerControls = () => fixture.controls;',
   '@/plugins/coverFallback': 'export const coverFallbackRevision = { value: 0 };',
-  '@/utils/cover': 'export const resolveCoverDisplayUrl = () => "";',
+  '@/utils/cover':
+    'export const resolveCoverDisplayUrl = (url, size = 400) => String(url ?? "").replace("{size}", String(size));',
+  '@/utils/coverTrim':
+    'export const resolveTrimmedCoverUrl = (...args) => fixture.coverTrim(...args);',
 };
 const realComponents = new Set(['LyricPage.vue', 'LyricPageTitlebar.vue', 'OverlayHeader.vue']);
 const bundle = await build({
@@ -75,8 +78,11 @@ const bundle = await build({
           loader: 'js',
         }));
         builder.onLoad({ filter: /.*/, namespace: 'component' }, (args) => ({
-          contents: `import { h } from 'vue'; export default { name: ${JSON.stringify(basename(args.path))},
+          // 用 CommonJS 导出：esbuild 把动态 import 的模块包成 { default: exports }，
+          // Vue 的异步组件才能正确解包到组件本身。
+          contents: `const { h } = require('vue'); module.exports = { name: ${JSON.stringify(basename(args.path))},
           inheritAttrs: false, setup(_, { attrs, slots }) { return () => h(${JSON.stringify(basename(args.path))}, attrs, slots.default?.()); } };`,
+          loader: 'js',
         }));
         builder.onLoad({ filter: /.*/, namespace: 'sfc' }, (args) => {
           const { descriptor } = parse(readFileSync(args.path, 'utf8'), { filename: args.path });
@@ -152,6 +158,7 @@ function setupFixture(t) {
     oldDocument = globalThis.document;
   const cleanups = [];
   fixture.cleanups = cleanups;
+  fixture.coverTrim = async (url) => ({ url, objectUrl: false });
   globalThis.window = {
     electron: { platform: 'linux' },
     setTimeout,
@@ -171,10 +178,16 @@ function setupFixture(t) {
     effectiveWindowBackground: {},
     lyricOffsetStep: 0.5,
     lyricPageAppearanceMode: 'dark',
+    lyricsPageSkinConfigs: {},
+    setWindowBackgroundSuspended(value) {
+      fixture.suspensionCalls.push(value);
+    },
   });
+  fixture.suspensionCalls = [];
   fixture.lyric = reactive({
     lines: [],
     displayLines: [],
+    rawLyric: '',
     sourceDialogOpen: false,
     currentTimeOffset: 0,
     loadedHash: '',
@@ -253,9 +266,9 @@ function setupFixture(t) {
   return { calls, listeners };
 }
 
-function mountPage() {
+function mountPage(props) {
   const tree = node('root');
-  const app = renderer.createApp(api.Page);
+  const app = renderer.createApp(api.Page, props);
   app.component('Icon', { render: () => h('icon') });
   app.mount(tree);
   fixture.cleanups.push(() => app.unmount());
@@ -283,7 +296,7 @@ test('registrations are namespaced, validated, and old disposers cannot remove r
     assert.throws(() => one.register(input));
   assert.throws(() => one.usePage(), /setup/);
   api.removeLyricsPagesByPlugin('test');
-  assert.equal(api.lyricsPages.value.length, 5); // 4 built-in skins + 1 plugin page
+  assert.equal(api.lyricsPages.value.length, 7); // 6 built-in skins + 1 plugin page
 });
 
 test('host and none modes replace native content, keep shared panels, and revoke stale actions', async (t) => {
@@ -540,4 +553,453 @@ test('page controls share reactive playback and validate seek, volume, queues, a
   assert.deepEqual(calls.at(-1), ['favorite']);
   scope.stop();
   assert.throws(() => page.panels.open('queue'), /关闭/);
+});
+
+test('full cover skin is built in and resolves from provider or view mode', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  const tree = mountPage();
+  await flush();
+  assert.ok(find(tree, 'FullCoverMode.vue'));
+  assert.equal(api.resolveLyricsPage('host:fullCover').title, '全屏封面');
+  assert.equal(api.resolveLyricSkinKey('host:fullCover', 'fullCover'), 'host:fullCover');
+  assert.equal(api.resolveLyricSkinKey('host', 'fullCover'), 'host:fullCover');
+  assert.equal(api.resolveLyricSkinKey('host', 'portrait'), 'host:portrait');
+});
+
+test('non-portrait skins only auto-hide player controls after delay and keep lyrics unchanged', async (t) => {
+  setupFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fixture.settings.lyricsPageProvider = 'host:cover';
+  fixture.settings.lyricViewMode = 'cover';
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:cover': { autoCollapseEnabled: true, autoCollapseDelay: 5 },
+    'host:ktv': { autoCollapseEnabled: false, autoCollapseDelay: 5 },
+  };
+  const tree = mountPage();
+  await flush();
+
+  const findPortraitButton = () =>
+    flatten(tree).find(
+      (el) =>
+        el.type === 'Button.vue' && String(el.props.class ?? '').includes('portrait-collapse-btn'),
+    );
+  const controls = () => find(tree, 'LyricPlayerControls.vue');
+
+  assert.equal(findPortraitButton(), undefined, '非写真皮肤不显示歌词收起按钮');
+  assert.equal(
+    find(tree, 'CoverMode.vue').props.collapsed,
+    undefined,
+    '非写真皮肤不下发歌词收起状态',
+  );
+  assert.equal(controls().props.style.opacity, 1);
+
+  // 默认延迟 5s（外加 500ms 初始缓冲）：按 50ms 小步推进让嵌套定时器在准确时刻排期
+  const advanceTimers = (ms) => {
+    let remaining = ms;
+    while (remaining > 0) {
+      const step = Math.min(50, remaining);
+      t.mock.timers.tick(step);
+      remaining -= step;
+    }
+  };
+  advanceTimers(5499);
+  await flush();
+  assert.equal(controls().props.style.opacity, 1);
+  t.mock.timers.tick(1);
+  await flush();
+  assert.equal(controls().props.style.opacity, 0);
+  assert.equal(controls().props.style.maxHeight, '0px');
+  assert.ok(find(tree, 'CoverMode.vue'), '控制栏隐藏后封面歌词组件照常挂载');
+
+  // 鼠标在页面上移动立即恢复控制栏显示
+  const pageRoot = flatten(tree).find(
+    (el) => el.type === 'div' && String(el.props.class ?? '').includes('lyric-page'),
+  );
+  pageRoot.props.onMousemove();
+  await flush();
+  assert.equal(controls().props.style.opacity, 1);
+
+  // 切到独立关闭开关的 KTV：控制栏不再自动隐藏，歌词组件同样不收起
+  fixture.settings.lyricsPageProvider = 'host:ktv';
+  fixture.settings.lyricViewMode = 'ktv';
+  await flush();
+  assert.equal(findPortraitButton(), undefined);
+  t.mock.timers.tick(120_000);
+  await flush();
+  assert.equal(controls().props.style.opacity, 1);
+  assert.equal(find(tree, 'KtvMode.vue').props.collapsed, undefined);
+});
+
+test('portrait skin keeps lyric collapse and its own collapseHideControls option', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:portrait';
+  fixture.settings.lyricViewMode = 'portrait';
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:portrait': {
+      autoCollapseEnabled: false,
+      autoCollapseDelay: 5,
+      collapseHideControls: true,
+    },
+    'host:cover': { autoCollapseEnabled: false, autoCollapseDelay: 5 },
+  };
+  const tree = mountPage();
+  await flush();
+
+  const button = flatten(tree).find(
+    (el) =>
+      el.type === 'Button.vue' && String(el.props.class ?? '').includes('portrait-collapse-btn'),
+  );
+  assert.ok(button, '写真皮肤保留顶部歌词收起按钮');
+  button.props.onClick();
+  await flush();
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+  assert.equal(find(tree, 'LyricPlayerControls.vue').props.style.opacity, 0);
+
+  // 切到封面（歌词不变化，控制栏按封面独立配置保持显示）
+  fixture.settings.lyricsPageProvider = 'host:cover';
+  fixture.settings.lyricViewMode = 'cover';
+  await flush();
+  assert.equal(find(tree, 'CoverMode.vue').props.collapsed, undefined);
+  assert.equal(find(tree, 'LyricPlayerControls.vue').props.style.opacity, 1);
+});
+
+test('portrait hidden controls reappear on mouse activity without expanding lyrics', async (t) => {
+  setupFixture(t);
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  fixture.settings.lyricsPageProvider = 'host:portrait';
+  fixture.settings.lyricViewMode = 'portrait';
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:portrait': {
+      autoCollapseEnabled: true,
+      autoCollapseDelay: 5,
+      collapseHideControls: true,
+    },
+  };
+  const tree = mountPage();
+  await flush();
+  const advanceTimers = (ms) => {
+    let remaining = ms;
+    while (remaining > 0) {
+      const step = Math.min(50, remaining);
+      t.mock.timers.tick(step);
+      remaining -= step;
+    }
+  };
+  const controls = () => find(tree, 'LyricPlayerControls.vue');
+
+  advanceTimers(5500);
+  await flush();
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+  assert.equal(controls().props.style.opacity, 0, '写真自动收起后底栏隐藏');
+
+  const pageRoot = flatten(tree).find(
+    (el) => el.type === 'div' && String(el.props.class ?? '').includes('lyric-page'),
+  );
+  pageRoot.props.onMousemove();
+  await flush();
+  assert.equal(controls().props.style.opacity, 1, '鼠标活动后底栏立即恢复显示');
+  assert.equal(controls().props.style.pointerEvents, undefined);
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true, '歌词仍保持底部两行收起');
+
+  advanceTimers(5000);
+  await flush();
+  assert.equal(controls().props.style.opacity, 0, '再次闲置后底栏重新隐藏');
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+});
+
+test('wallpaper presentation only passes broadcast collapsed state to portrait lyrics', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:portrait';
+  fixture.settings.lyricViewMode = 'portrait';
+  const tree = mountPage({ presentation: 'wallpaper', portraitCollapsed: true });
+  await flush();
+  assert.equal(find(tree, 'PortraitMode.vue').props.collapsed, true);
+
+  fixture.settings.lyricsPageProvider = 'host:amll';
+  fixture.settings.lyricViewMode = 'amll';
+  await flush();
+  assert.equal(
+    find(tree, 'AmllMode.vue').props.collapsed,
+    undefined,
+    '壁纸端非写真皮肤歌词也不收起',
+  );
+});
+
+test('ktv skin is built in and resolves from provider or view mode', async (t) => {
+  setupFixture(t);
+  fixture.settings.lyricsPageProvider = 'host:ktv';
+  fixture.settings.lyricViewMode = 'ktv';
+  const tree = mountPage();
+  await flush();
+  assert.equal(api.resolveLyricsPage('host:ktv').title, 'KTV');
+  assert.equal(api.resolveLyricSkinKey('host:ktv', 'ktv'), 'host:ktv');
+  assert.equal(api.resolveLyricSkinKey('host', 'ktv'), 'host:ktv');
+  assert.ok(find(tree, 'KtvMode.vue'));
+});
+
+test('full cover layout stays stable while a switched track is loading lyrics', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const tree = mountPage();
+  await flush();
+  assert.equal(
+    find(tree, 'img').props.src,
+    'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299226.jpg',
+    '全屏封面大图应把 CDN 路径里的尺寸段替换为 1200',
+  );
+  const props = () => {
+    const node = find(tree, 'FullCoverMode.vue');
+    return node.props['full-cover'] ?? node.props.fullCover;
+  };
+  assert.equal(props(), true);
+  // 切歌瞬间旧歌词被清空、新歌词还在加载：应保持全屏封面版式，不能先闪出 Apple Music 封面卡片
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  fixture.lyric.isLoading = true;
+  await flush();
+  assert.equal(props(), true);
+  // 歌词加载完成
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.lyric.isLoading = false;
+  await flush();
+  assert.equal(props(), true);
+  // 无时间轴纯文本歌词走静态兜底显示，同样算有歌词，应保持全屏封面版式
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  fixture.lyric.rawLyric = 'nothing';
+  await flush();
+  assert.equal(props(), true);
+  // 没有歌词（加载完成但无任何歌词）时也保持全屏封面版式，不再回落 Apple Music 双栏样式
+  fixture.lyric.rawLyric = '';
+  await flush();
+  assert.equal(props(), true);
+});
+
+test('切歌等待新封面期间保留旧封面，避免壁纸消失重建', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'a',
+    name: 'Song A',
+    hash: 'hash-a',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const pending = [];
+  fixture.coverTrim = (url, options) => {
+    let resolve;
+    const promise = new Promise((res) => (resolve = res));
+    pending.push({ url, signal: options?.signal, resolve });
+    return promise;
+  };
+  const tree = mountPage();
+  await flush();
+  const fullA = 'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299226.jpg';
+  const fullB = 'https://imge.kugou.com/stdmusic/1200/20200525/20200525180206299299.jpg';
+  const imgSrcs = () =>
+    flatten(tree)
+      .filter((el) => el.type === 'img')
+      .map((el) => el.props.src);
+  pending[0].resolve({ url: fullA, objectUrl: false });
+  await flush();
+  assert.ok(imgSrcs().includes(fullA), '首张全屏封面应显示');
+  // 首张封面加载完成并完成淡入，成为底图
+  const firstIncoming = flatten(tree).find((el) => el.type === 'img' && el.props.src === fullA);
+  firstIncoming.props.onLoad?.();
+  await new Promise((resolve) => setTimeout(resolve, 480));
+  await flush();
+  assert.ok(imgSrcs().includes(fullA), '首张封面应成为底图');
+
+  // 切歌：新歌进入歌词加载中，新封面裁边还没返回，旧封面必须继续留在画面上
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299299.jpg',
+  };
+  fixture.lyric.lines = [];
+  fixture.lyric.displayLines = [];
+  fixture.lyric.isLoading = true;
+  await flush();
+  assert.ok(pending.length >= 2, '切歌后应发起新封面裁边');
+  assert.ok(imgSrcs().includes(fullA), '新封面未就绪前旧封面不能消失');
+
+  // 裁边完成、新图尚未加载完成：旧封面仍在底层，新封面作为 incoming 层叠上去
+  pending.at(-1).resolve({ url: fullB, objectUrl: false });
+  await flush();
+  assert.ok(imgSrcs().includes(fullA), '新封面淡入期间旧封面不能消失');
+  assert.ok(imgSrcs().includes(fullB), '新封面应挂载到 incoming 层');
+
+  // 新图加载完成并走完淡入：底图换成新封面，旧图移除
+  const incoming = flatten(tree).find((el) => el.type === 'img' && el.props.src === fullB);
+  incoming.props.onLoad?.();
+  await new Promise((resolve) => setTimeout(resolve, 480));
+  await flush();
+  assert.ok(!imgSrcs().includes(fullA), '淡入完成后应移除旧封面');
+  assert.ok(imgSrcs().includes(fullB), '新封面应成为底图');
+});
+
+test('full cover layout is unaffected by frosted or transparent window effects', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.settings.effectiveWindowBackground = { enabled: true, frosted: true, transparency: 100 };
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const tree = mountPage();
+  await flush();
+  const props = () => {
+    const node = find(tree, 'FullCoverMode.vue');
+    return node.props['full-cover'] ?? node.props.fullCover;
+  };
+  assert.equal(props(), true, '毛玻璃开启时仍应保持全屏封面版式');
+  fixture.settings.effectiveWindowBackground = { enabled: true, frosted: false, transparency: 60 };
+  await flush();
+  assert.equal(props(), true, '透明效果开启时仍应保持全屏封面版式');
+});
+
+test('全屏封面默认临时关闭窗口透明与毛玻璃，可在皮肤配置中关闭', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  mountPage();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '默认应临时关闭窗口透明与毛玻璃');
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:fullCover': { temporarilyDisableWindowEffects: false },
+  };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '关闭开关后应恢复窗口透明与毛玻璃');
+  fixture.settings.lyricsPageSkinConfigs = {
+    'host:fullCover': { temporarilyDisableWindowEffects: true },
+  };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true);
+  // 切到其他皮肤时恢复用户原有的窗口背景效果
+  fixture.settings.lyricsPageProvider = 'host:cover';
+  fixture.settings.lyricViewMode = 'cover';
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false);
+});
+
+test('回落 Apple Music 双栏版式时不挂起窗口透明与毛玻璃', async (t) => {
+  const { listeners } = setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  mountPage();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '整页封面版式生效时应挂起窗口效果');
+
+  // 窗口收窄 → 回落双栏版式，窗口效果照常生效（设置项文案只说「进入全屏封面时」）
+  globalThis.window.innerWidth = 600;
+  listeners.get('resize')();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '窄屏回落双栏版式时不应挂起窗口效果');
+
+  // 恢复宽度、换到没有封面的歌曲 → 同样回落，不再挂起
+  globalThis.window.innerWidth = 1280;
+  listeners.get('resize')();
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), true, '重新满足条件后应恢复挂起');
+  fixture.controls.currentTrack.value = { id: 'c', name: 'Song C', hash: 'hash-c' };
+  await flush();
+  assert.equal(fixture.suspensionCalls.at(-1), false, '无封面回落时不应挂起窗口效果');
+});
+
+test('unmount during cover trim revokes late object URL instead of writing state', async (t) => {
+  setupFixture(t);
+  globalThis.window.innerWidth = 1280;
+  fixture.settings.lyricsPageProvider = 'host:fullCover';
+  fixture.settings.lyricViewMode = 'fullCover';
+  fixture.controls.currentTrack.value = {
+    id: 'b',
+    name: 'Song B',
+    hash: 'hash-b',
+    mixSongId: '200',
+    coverUrl: 'https://imge.kugou.com/stdmusic/400/20200525/20200525180206299226.jpg',
+  };
+  fixture.lyric.lines = [{}];
+  fixture.lyric.displayLines = [{}];
+  const pending = [];
+  fixture.coverTrim = (url, options) => {
+    let resolve;
+    const promise = new Promise((res) => (resolve = res));
+    pending.push({ url, signal: options?.signal, resolve });
+    return promise;
+  };
+  const tree = node('root');
+  const app = renderer.createApp(api.Page);
+  app.component('Icon', { render: () => h('icon') });
+  app.mount(tree);
+  let unmounted = false;
+  const unmount = () => {
+    if (unmounted) return;
+    unmounted = true;
+    app.unmount();
+  };
+  fixture.cleanups.push(unmount);
+  await flush();
+  assert.ok(pending.length >= 1, '挂载后应发起封面裁边请求');
+  const last = pending.at(-1);
+  assert.equal(last.signal.aborted, false);
+  const revoked = [];
+  const originalRevoke = URL.revokeObjectURL;
+  URL.revokeObjectURL = (value) => revoked.push(value);
+  t.after(() => {
+    URL.revokeObjectURL = originalRevoke;
+  });
+  unmount();
+  assert.equal(last.signal.aborted, true, '卸载应中止进行中的裁边请求');
+  last.resolve({ url: 'blob:late-trim', objectUrl: true });
+  await flush();
+  assert.deepEqual(revoked, ['blob:late-trim']);
+  assert.ok(
+    !flatten(tree).some((el) => el.type === 'img' && el.props.src === 'blob:late-trim'),
+    '卸载后不得再把迟到的裁边结果写入展示地址',
+  );
 });

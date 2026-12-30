@@ -1,18 +1,8 @@
 <script setup lang="ts">
 import { vTooltip } from '@/components/ui/tooltip';
-import { watchUserSession } from '@/utils/watchUserSession';
 
 defineOptions({ name: 'personal-fm' });
-import { computed, onActivated, onDeactivated, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { captureUserSession } from '@/utils/userSession';
-import {
-  PERSONAL_FM_QUEUE_ID,
-  getPersonalFmModePresentation,
-  getPersonalFmSongPoolPresentation,
-  usePlaylistStore,
-} from '@/stores/playlist';
-import { usePlayerStore } from '@/stores/player';
-import { useUserStore } from '@/stores/user';
+import { computed, ref } from 'vue';
 import { useThemeStore } from '@/stores/theme';
 import { createThemedIconCoverUrl } from '@/utils/cover';
 import { iconHeartFilled, iconHeartOff, iconPause, iconPlay, iconPulse } from '@/icons';
@@ -22,126 +12,49 @@ import Cover from '@/components/ui/Cover.vue';
 import Skeleton from '@/components/ui/Skeleton.vue';
 import SliverHeader from '@/components/music/DetailPageSliverHeader.vue';
 import { getSongQualityTags } from '@/utils/song';
-import type { PersonalFmMode, PersonalFmSongPoolId } from '@/stores/playlist';
-import type { Song } from '@/models/song';
 import PageScrollContainer from '@/components/ui/PageScrollContainer.vue';
+import PersonalFmContextMenu from '@/components/discovery/PersonalFmContextMenu.vue';
+import { usePersonalFmHero, type PersonalFmDisc } from '@/composables/usePersonalFmHero';
 
-const playlistStore = usePlaylistStore();
-const playerStore = usePlayerStore();
-const userStore = useUserStore();
 const themeStore = useThemeStore();
-const personalFmLoading = ref(false);
-const personalFmPreloading = ref(false);
-const personalFmVinylsRef = ref<HTMLElement | null>(null);
-const personalFmVisibleSideCount = ref(3);
-let personalFmVinylsObserver: ResizeObserver | null = null;
-let personalFmPreviewPromise: Promise<Song | null> | null = null;
-let disposed = false;
-let active = true;
-let generation = 0;
-const captureScope = () => {
-  const token = generation;
-  const isSessionCurrent = captureUserSession(userStore);
-  return () => !disposed && active && token === generation && isSessionCurrent();
+// 私人 FM 主视觉的状态、守卫与动画逻辑与首页推荐卡片共用（见 usePersonalFmHero）。
+const hero = usePersonalFmHero();
+const {
+  personalFmLoading,
+  personalFmVinylsRef,
+  setPersonalFmDiscRowRef,
+  fmReelAnimated,
+  personalFmSpinKey,
+  isLoggedIn,
+  personalFmCurrentDisc,
+  isPersonalFmPlaying,
+  isPersonalFmInitialLoading,
+  personalFmDiscs,
+  personalFmDiscLabel,
+  personalFmModeOptions,
+  personalFmSongPoolOptions,
+  selectedModeIndex,
+  selectedSongPoolIndex,
+  personalFmPresentation,
+  personalFmSongPoolPresentation,
+  onReelLeave,
+  handlePlayPersonalFm,
+  handlePersonalFmDiscClick,
+  handleDislikePersonalFm,
+  selectSongPoolTab,
+  selectFmModeTab,
+} = hero;
+
+const contextMenuRef = ref<InstanceType<typeof PersonalFmContextMenu> | null>(null);
+const openButtonContextMenu = (event: MouseEvent) => {
+  contextMenuRef.value?.openButtonMenu(personalFmCurrentDisc.value, event);
 };
-const capturePlaybackScope = (isCurrent: () => boolean) => {
-  const sequence = playerStore.playbackRequestSeq;
-  const queueId = playlistStore.activeQueueId;
-  return (allowFmActivation = false) =>
-    isCurrent() &&
-    sequence === playerStore.playbackRequestSeq &&
-    (playlistStore.activeQueueId === queueId ||
-      (allowFmActivation && playlistStore.activeQueueId === PERSONAL_FM_QUEUE_ID));
-};
-const invalidateOperations = () => {
-  generation++;
-  personalFmLoading.value = false;
-  personalFmPreloading.value = false;
-  personalFmPreviewPromise = null;
+const openDiscContextMenu = (disc: PersonalFmDisc, event: MouseEvent) => {
+  if (!disc.track) return;
+  contextMenuRef.value?.openDiscMenu(disc.track, disc.current, event);
 };
 
-const personalFmModeOptions: Array<{ value: PersonalFmMode; label: string }> = [
-  { value: 'normal', label: '红心' },
-  { value: 'small', label: '小众' },
-  { value: 'peak', label: '速览' },
-  { value: 'radio', label: '电台' },
-];
-
-const personalFmSongPoolOptions: Array<{ value: PersonalFmSongPoolId; label: string }> = [
-  { value: 0, label: '口味' },
-  { value: 1, label: '风格' },
-  { value: 2, label: '探索' },
-];
-
-const selectSongPoolTab = (index: number) => {
-  const option = personalFmSongPoolOptions[index];
-  if (option) void handleChangePersonalFmSongPool(option.value);
-};
-const selectFmModeTab = (index: number) => {
-  const option = personalFmModeOptions[index];
-  if (option) void handleChangePersonalFmMode(option.value);
-};
-
-const personalFmQueue = computed(
-  () => playlistStore.playbackQueues.find((queue) => queue.id === PERSONAL_FM_QUEUE_ID) ?? null,
-);
-const isLoggedIn = computed(() => userStore.isLoggedIn);
-const personalFmCurrentTrack = computed(() => playlistStore.getPersonalFmPreviewTrack());
-const isPersonalFmActive = computed(() => playlistStore.activeQueueId === PERSONAL_FM_QUEUE_ID);
-const personalFmQueueCurrentTrackId = computed(() =>
-  String(personalFmQueue.value?.currentTrackId ?? ''),
-);
-const isPersonalFmCurrentTrackActive = computed(() => {
-  const queueTrackId = personalFmQueueCurrentTrackId.value;
-  if (!queueTrackId) return false;
-  return (
-    playerStore.currentSourceQueueId === PERSONAL_FM_QUEUE_ID &&
-    String(playerStore.currentTrackId ?? '') === queueTrackId
-  );
-});
-const isPersonalFmPlaying = computed(
-  () => isPersonalFmCurrentTrackActive.value && playerStore.isPlaying,
-);
-const personalFmDisplayTracks = computed(() => playlistStore.getPersonalFmDisplayTracks(5));
-const personalFmNowPlayingTrack = computed(() => {
-  const queue = personalFmQueue.value;
-  const queueCurrentTrackId = String(queue?.currentTrackId ?? '');
-  if (queue && queueCurrentTrackId) {
-    return (
-      queue.songs.find((song) => String(song.id) === queueCurrentTrackId) ??
-      personalFmCurrentTrack.value
-    );
-  }
-  return personalFmCurrentTrack.value;
-});
-const personalFmCurrentDisc = computed(
-  () => personalFmNowPlayingTrack.value ?? personalFmCurrentTrack.value,
-);
-const isPersonalFmInitialLoading = computed(
-  () => (personalFmLoading.value || personalFmPreloading.value) && !personalFmCurrentDisc.value,
-);
-const personalFmSideTracks = computed(() => {
-  const currentId = String(personalFmCurrentDisc.value?.id ?? '');
-  return personalFmDisplayTracks.value
-    .filter((track) => String(track.id) !== currentId)
-    .slice(0, 3);
-});
-const personalFmVisibleSideTracks = computed(() =>
-  personalFmSideTracks.value.slice(0, personalFmVisibleSideCount.value),
-);
-const selectedPersonalFmMode = computed(() => playlistStore.personalFmMode);
-const selectedPersonalFmSongPoolId = computed(() => playlistStore.personalFmSongPoolId);
-const personalFmPresentation = computed(() =>
-  getPersonalFmModePresentation(selectedPersonalFmMode.value),
-);
-const personalFmSongPoolPresentation = computed(() =>
-  getPersonalFmSongPoolPresentation(selectedPersonalFmSongPoolId.value),
-);
-const personalFmCurrentTrackReason = computed(() => {
-  const track = personalFmCurrentDisc.value;
-  if (!track) return '';
-  return track.recDesc || '';
-});
+const personalFmCurrentTrackReason = computed(() => personalFmCurrentDisc.value?.recDesc || '');
 const personalFmCurrentTrackAlbum = computed(() => {
   const track = personalFmCurrentDisc.value;
   return String(track?.albumName ?? track?.album ?? '').trim();
@@ -168,277 +81,6 @@ const personalFmCurrentTrackInfoChips = computed(() => {
 const personalFmCoverUrl = computed(() =>
   createThemedIconCoverUrl(themeStore.sourceColor, iconPulse),
 );
-
-const updatePersonalFmVisibleSideCount = () => {
-  const element = personalFmVinylsRef.value;
-  if (!element) {
-    personalFmVisibleSideCount.value = 3;
-    return;
-  }
-
-  const reservedWidth = 92;
-  const gap = 28;
-  const discWidths = [186, 168, 168];
-  const availableWidth = Math.max(0, element.clientWidth - reservedWidth + 18);
-
-  let count = 0;
-  let usedWidth = 0;
-
-  for (const [index, width] of discWidths.entries()) {
-    const nextWidth = width + (index > 0 ? gap : 0);
-    if (usedWidth + nextWidth > availableWidth && count > 0) break;
-    if (usedWidth + nextWidth > availableWidth && count === 0) {
-      count = 1;
-      break;
-    }
-    usedWidth += nextWidth;
-    count += 1;
-  }
-
-  personalFmVisibleSideCount.value = Math.max(1, Math.min(discWidths.length, count || 1));
-};
-
-const playCurrentPersonalFm = async () => {
-  await playerStore.playPersonalFmTrack();
-};
-
-const resumeCurrentPersonalFm = async () => {
-  const targetTrack = personalFmCurrentDisc.value ?? personalFmCurrentTrack.value;
-  if (!targetTrack) return false;
-
-  await playerStore.playPersonalFmTrack(targetTrack);
-  return true;
-};
-
-const handlePlayPersonalFm = async () => {
-  if (disposed || !active || !isLoggedIn.value || personalFmLoading.value) return;
-  const isCurrent = captureScope();
-  const isPlaybackCurrent = capturePlaybackScope(isCurrent);
-  const resetPending = playlistStore.isPersonalFmSessionResetPending();
-  if (
-    isPersonalFmCurrentTrackActive.value &&
-    personalFmQueue.value?.songs.length &&
-    !resetPending
-  ) {
-    await playerStore.togglePlay();
-    return;
-  }
-  personalFmLoading.value = true;
-  try {
-    if (resetPending && personalFmPreviewPromise) {
-      await personalFmPreviewPromise;
-      if (!isPlaybackCurrent()) return;
-    }
-
-    const latestResetPending = playlistStore.isPersonalFmSessionResetPending();
-    if (!latestResetPending) {
-      const resumed = await resumeCurrentPersonalFm();
-      if (resumed) return;
-    }
-
-    const ready = await playlistStore.startPersonalFm({
-      fresh: true,
-      mode: selectedPersonalFmMode.value,
-      recreate: latestResetPending,
-      retainBuffer: latestResetPending,
-      isCurrent: () => isPlaybackCurrent(true),
-    });
-    if (!ready || !isPlaybackCurrent(true)) return;
-    await playCurrentPersonalFm();
-  } finally {
-    if (isCurrent()) personalFmLoading.value = false;
-  }
-};
-
-const handleSelectPersonalFmTrack = async (track: Song) => {
-  if (disposed || !active || !isLoggedIn.value || personalFmLoading.value) return;
-  const isCurrent = captureScope();
-  const isPlaybackCurrent = capturePlaybackScope(isCurrent);
-
-  const targetId = String(track.id ?? '');
-  if (!targetId) return;
-
-  if (isPersonalFmActive.value && String(playerStore.currentTrackId ?? '') === targetId) {
-    if (!playerStore.isPlaying) {
-      await playerStore.togglePlay();
-    }
-    return;
-  }
-
-  personalFmLoading.value = true;
-  try {
-    if (playlistStore.isPersonalFmSessionResetPending()) {
-      const ready = await playlistStore.startPersonalFm({
-        fresh: true,
-        mode: selectedPersonalFmMode.value,
-        recreate: true,
-        isCurrent: () => isPlaybackCurrent(true),
-      });
-      if (!ready || !isPlaybackCurrent(true)) return;
-      await playCurrentPersonalFm();
-      return;
-    }
-    await playerStore.playPersonalFmTrack(track);
-  } finally {
-    if (isCurrent()) personalFmLoading.value = false;
-  }
-};
-
-const handleChangePersonalFmMode = async (mode: PersonalFmMode) => {
-  if (
-    disposed ||
-    !active ||
-    !isLoggedIn.value ||
-    personalFmLoading.value ||
-    mode === selectedPersonalFmMode.value
-  )
-    return;
-  const isCurrent = captureScope();
-  const isPlaybackCurrent = capturePlaybackScope(isCurrent);
-  const wasActive = isPersonalFmActive.value;
-  personalFmLoading.value = true;
-  try {
-    const preview = await playlistStore.resetPersonalFmPreview({
-      mode,
-      songPoolId: selectedPersonalFmSongPoolId.value,
-      action: 'login',
-    });
-    if (preview && wasActive && isPersonalFmActive.value && isPlaybackCurrent()) {
-      await playCurrentPersonalFm();
-    }
-  } finally {
-    if (isCurrent()) personalFmLoading.value = false;
-  }
-};
-
-const handleChangePersonalFmSongPool = async (songPoolId: PersonalFmSongPoolId) => {
-  if (
-    disposed ||
-    !active ||
-    !isLoggedIn.value ||
-    personalFmLoading.value ||
-    songPoolId === selectedPersonalFmSongPoolId.value
-  )
-    return;
-  const isCurrent = captureScope();
-  const isPlaybackCurrent = capturePlaybackScope(isCurrent);
-  const wasActive = isPersonalFmActive.value;
-  personalFmLoading.value = true;
-  try {
-    const preview = await playlistStore.resetPersonalFmPreview({
-      mode: selectedPersonalFmMode.value,
-      songPoolId,
-      action: 'change_song_pool',
-    });
-    if (preview && wasActive && isPersonalFmActive.value && isPlaybackCurrent()) {
-      await playCurrentPersonalFm();
-    }
-  } finally {
-    if (isCurrent()) personalFmLoading.value = false;
-  }
-};
-
-const handleDislikePersonalFm = async () => {
-  const currentTrack = personalFmNowPlayingTrack.value ?? personalFmCurrentTrack.value;
-  if (disposed || !active || !isLoggedIn.value || personalFmLoading.value || !currentTrack) return;
-  const isCurrent = captureScope();
-
-  personalFmLoading.value = true;
-  try {
-    if (!isPersonalFmActive.value || !playerStore.currentTrackId) {
-      await playlistStore.resetPersonalFmPreview({
-        mode: selectedPersonalFmMode.value,
-        songPoolId: selectedPersonalFmSongPoolId.value,
-        action: 'login',
-      });
-      return;
-    }
-
-    await playerStore.dislikePersonalFm();
-  } finally {
-    if (isCurrent()) personalFmLoading.value = false;
-  }
-};
-
-const preloadPersonalFmPreview = () => {
-  if (disposed || !active || !isLoggedIn.value) return Promise.resolve(null);
-  if (personalFmPreviewPromise) return personalFmPreviewPromise;
-  const isCurrent = captureScope();
-  personalFmPreloading.value = true;
-  const request = playlistStore
-    .resetPersonalFmPreview({
-      mode: selectedPersonalFmMode.value,
-      songPoolId: selectedPersonalFmSongPoolId.value,
-      preserveQueue: true,
-      action: 'login',
-    })
-    .finally(() => {
-      if (isCurrent() && personalFmPreviewPromise === request) {
-        personalFmPreloading.value = false;
-        personalFmPreviewPromise = null;
-      }
-    });
-  personalFmPreviewPromise = request;
-  return request;
-};
-const ensurePreview = () => {
-  if (
-    disposed ||
-    !active ||
-    !isLoggedIn.value ||
-    personalFmLoading.value ||
-    personalFmPreloading.value
-  )
-    return;
-  if (
-    !personalFmCurrentTrack.value ||
-    (playlistStore.isPersonalFmSessionResetPending() && !playlistStore.personalFmBuffer.length)
-  ) {
-    void preloadPersonalFmPreview();
-  }
-};
-const bindVinylsObserver = () => {
-  personalFmVinylsObserver?.disconnect();
-  personalFmVinylsObserver = null;
-  if (disposed || !active) return;
-  updatePersonalFmVisibleSideCount();
-  if (typeof ResizeObserver !== 'undefined' && personalFmVinylsRef.value) {
-    const observer = new ResizeObserver(() => {
-      if (!disposed && active && personalFmVinylsObserver === observer)
-        updatePersonalFmVisibleSideCount();
-    });
-    personalFmVinylsObserver = observer;
-    observer.observe(personalFmVinylsRef.value);
-  }
-};
-
-watchUserSession(userStore, invalidateOperations, { flush: 'sync' });
-watchUserSession(userStore, () => {
-  if (!disposed && active && isLoggedIn.value) void preloadPersonalFmPreview();
-});
-watch(personalFmVinylsRef, bindVinylsObserver);
-onMounted(() => {
-  ensurePreview();
-  bindVinylsObserver();
-});
-onBeforeUnmount(() => {
-  disposed = true;
-  active = false;
-  invalidateOperations();
-  personalFmVinylsObserver?.disconnect();
-  personalFmVinylsObserver = null;
-});
-onDeactivated(() => {
-  active = false;
-  invalidateOperations();
-  personalFmVinylsObserver?.disconnect();
-  personalFmVinylsObserver = null;
-});
-onActivated(() => {
-  active = true;
-  ensurePreview();
-  bindVinylsObserver();
-});
 </script>
 
 <template>
@@ -491,11 +133,7 @@ onActivated(() => {
             <CustomTabBar
               class="radio-strategy-switch"
               :tabs="personalFmSongPoolOptions.map((option) => option.label)"
-              :model-value="
-                personalFmSongPoolOptions.findIndex(
-                  (option) => option.value === selectedPersonalFmSongPoolId,
-                )
-              "
+              :model-value="selectedSongPoolIndex"
               :disabled="personalFmLoading"
               role="radiogroup"
               aria-label="私人 FM 歌曲范围"
@@ -508,11 +146,7 @@ onActivated(() => {
               class="radio-strategy-switch"
               size="sm"
               :tabs="personalFmSongPoolOptions.map((option) => option.label)"
-              :model-value="
-                personalFmSongPoolOptions.findIndex(
-                  (option) => option.value === selectedPersonalFmSongPoolId,
-                )
-              "
+              :model-value="selectedSongPoolIndex"
               :disabled="personalFmLoading"
               role="radiogroup"
               aria-label="私人 FM 歌曲范围"
@@ -524,16 +158,12 @@ onActivated(() => {
         <section class="fm-shell px-6 pt-3">
           <!-- 播放区随页面滚动，为低窗口中的当前播放卡片保留完整可视空间。 -->
           <div class="fm-play-section">
-            <div class="radio-hero">
+            <div ref="personalFmVinylsRef" class="radio-hero">
               <div class="radio-card">
                 <CustomTabBar
                   class="radio-mode-switch"
                   :tabs="personalFmModeOptions.map((option) => option.label)"
-                  :model-value="
-                    personalFmModeOptions.findIndex(
-                      (option) => option.value === selectedPersonalFmMode,
-                    )
-                  "
+                  :model-value="selectedModeIndex"
                   :disabled="personalFmLoading"
                   role="radiogroup"
                   aria-label="私人 FM 模式"
@@ -559,6 +189,7 @@ onActivated(() => {
                       tooltip="不喜欢"
                       :disabled="personalFmLoading || !personalFmCurrentDisc"
                       @click="handleDislikePersonalFm"
+                      @contextmenu.prevent.stop="openButtonContextMenu"
                     >
                       <Icon :icon="iconHeartOff" width="24" height="24" />
                     </Button>
@@ -585,63 +216,49 @@ onActivated(() => {
                   </div>
                 </div>
               </div>
-              <div v-if="personalFmCurrentDisc" class="radio-current-disc">
-                <button
-                  v-tooltip="
-                    `${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`
-                  "
-                  type="button"
-                  class="radio-vinyl radio-vinyl-current"
-                  :aria-label="`${isPersonalFmPlaying ? '暂停' : '播放'} ${personalFmCurrentDisc.title}`"
-                  @click="handlePlayPersonalFm"
+              <TransitionGroup
+                :ref="setPersonalFmDiscRowRef"
+                tag="div"
+                :name="fmReelAnimated ? 'fm-disc' : 'fm-disc-off'"
+                class="radio-disc-row"
+                @leave="onReelLeave"
+              >
+                <div
+                  v-for="(disc, index) in personalFmDiscs"
+                  :key="disc.key"
+                  :data-disc-key="disc.key"
+                  class="radio-disc"
+                  :class="{ 'is-current': disc.current }"
+                  :style="{ zIndex: 4 - index }"
                 >
-                  <div class="radio-vinyl-core" :class="{ 'is-spinning': isPersonalFmPlaying }">
-                    <Cover
-                      :url="personalFmCurrentDisc.coverUrl"
-                      :size="320"
-                      :borderRadius="'50%'"
-                      class="w-full h-full"
-                    />
-                  </div>
-                </button>
-              </div>
-              <div v-else-if="isPersonalFmInitialLoading" class="radio-current-disc">
-                <div class="radio-vinyl radio-vinyl-current radio-vinyl-skeleton">
-                  <Skeleton variant="circle" width="100%" height="100%" />
-                </div>
-              </div>
-              <div ref="personalFmVinylsRef" class="radio-vinyls">
-                <template v-if="isPersonalFmInitialLoading">
-                  <div
-                    v-for="index in 2"
-                    :key="index"
-                    class="radio-vinyl radio-vinyl-skeleton"
-                    :class="[`radio-vinyl-${index}`]"
-                  >
+                  <template v-if="disc.track">
+                    <button
+                      v-tooltip="personalFmDiscLabel(disc)"
+                      type="button"
+                      class="radio-vinyl"
+                      :aria-label="personalFmDiscLabel(disc)"
+                      @click="handlePersonalFmDiscClick(disc)"
+                      @contextmenu.prevent.stop="openDiscContextMenu(disc, $event)"
+                    >
+                      <div
+                        class="radio-vinyl-core"
+                        :data-spin-key="disc.key"
+                        :class="{ 'is-spinning': personalFmSpinKey === disc.key }"
+                      >
+                        <Cover
+                          :url="disc.track.coverUrl"
+                          :size="320"
+                          :borderRadius="'50%'"
+                          class="w-full h-full"
+                        />
+                      </div>
+                    </button>
+                  </template>
+                  <div v-else class="radio-vinyl radio-vinyl-skeleton">
                     <Skeleton variant="circle" width="100%" height="100%" />
                   </div>
-                </template>
-
-                <template v-else>
-                  <button
-                    v-tooltip="`播放 ${track.name} · ${track.artist}`"
-                    v-for="(track, index) in personalFmVisibleSideTracks"
-                    :key="`${track.id}:${track.hash ?? ''}:${index}`"
-                    type="button"
-                    class="radio-vinyl"
-                    :class="[`radio-vinyl-${index + 1}`]"
-                    :aria-label="`播放 ${track.name} · ${track.artist}`"
-                    @click="handleSelectPersonalFmTrack(track)"
-                  >
-                    <Cover
-                      :url="track.coverUrl"
-                      :size="320"
-                      :borderRadius="'50%'"
-                      class="w-full h-full"
-                    />
-                  </button>
-                </template>
-              </div>
+                </div>
+              </TransitionGroup>
             </div>
           </div>
 
@@ -705,6 +322,7 @@ onActivated(() => {
         </section>
       </template>
     </div>
+    <PersonalFmContextMenu ref="contextMenuRef" @dislike-current="handleDislikePersonalFm" />
   </PageScrollContainer>
 </template>
 
@@ -730,8 +348,9 @@ onActivated(() => {
 .radio-hero {
   position: relative;
   --radio-card-size: 248px;
-  --radio-current-size: 176px;
-  --radio-current-overlap: 88px;
+  --radio-disc-start: 160px;
+  --radio-disc-size: 176px;
+  --radio-disc-gap: 28px;
   display: grid;
   grid-template-columns: var(--radio-card-size) minmax(0, 1fr);
   align-items: center;
@@ -901,24 +520,25 @@ onActivated(() => {
   animation: radio-play-spin 0.75s linear infinite;
 }
 
-.radio-vinyls {
-  position: relative;
-  min-height: 188px;
-  display: flex;
-  align-items: center;
-  gap: 28px;
-  padding-left: 112px;
-  overflow: visible;
-}
-
-.radio-current-disc {
+.radio-disc-row {
   position: absolute;
   top: 50%;
-  left: calc(var(--radio-card-size) - var(--radio-current-overlap));
-  width: var(--radio-current-size);
-  height: var(--radio-current-size);
+  left: var(--radio-disc-start);
+  display: flex;
+  align-items: center;
+  gap: var(--radio-disc-gap);
   transform: translateY(-50%);
   z-index: 1;
+  /* 离场唱片以 absolute 回到旧位置后再做位移动画：不能在随内容收缩的行容器上裁剪，
+     否则宽度收缩时末尾唱片旧位置落在新行宽之外，第一帧就被裁掉、看不到向右滑出动画。
+     向左滚入海报的销毁动画由海报 z-index 遮挡，不需要这里裁切。 */
+}
+
+.radio-disc {
+  position: relative;
+  flex: 0 0 auto;
+  width: var(--radio-disc-size);
+  height: var(--radio-disc-size);
 }
 
 .radio-vinyl {
@@ -985,12 +605,6 @@ onActivated(() => {
   border-radius: 50%;
 }
 
-.radio-vinyl-current {
-  position: relative;
-  width: var(--radio-current-size);
-  height: var(--radio-current-size);
-}
-
 .radio-vinyl-core {
   width: 100%;
   height: 100%;
@@ -1011,6 +625,40 @@ onActivated(() => {
   }
   to {
     transform: rotate(120deg);
+  }
+}
+
+/* 场记板式轮转：稳定 key 让 TransitionGroup 把每张唱片从旧位置平滑移动到新位置。 */
+.fm-disc-move,
+.fm-disc-enter-active {
+  transition:
+    transform 480ms ease-in-out,
+    opacity 480ms ease-in-out;
+}
+
+.fm-disc-enter-from {
+  transform: translateX(40px) scale(0.82);
+  opacity: 0;
+}
+
+/* 离场动画由 JS 钩子 onReelLeave 用 Web Animations API 播放（方向按批次判定），
+   这里只保留脱离文档流所需的定位，避免 CSS transform 与 JS 动画冲突。 */
+.fm-disc-leave-active {
+  position: absolute;
+  z-index: 0 !important;
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .fm-disc-move,
+  .fm-disc-enter-active,
+  .fm-disc-leave-active {
+    transition: none;
+  }
+
+  /* 过渡已被禁用时，入场起始位移仍会闪一帧，直接清掉。 */
+  .fm-disc-enter-from {
+    transform: none;
   }
 }
 

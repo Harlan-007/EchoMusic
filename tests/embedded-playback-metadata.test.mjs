@@ -241,7 +241,7 @@ const pixel = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a9O8AAAAASUVORK5CYII=',
   'base64',
 );
-test('cover cache adopts native files, bounds storage and rejects unsafe/invalid resources', async () => {
+test('cover cache adopts native files, bounds storage and rejects unsafe/invalid resources', async (t) => {
   const root = await mkdtemp(path.join(tmpdir(), 'echo-embedded-cover-'));
   try {
     const cache = new EmbeddedCoverCache(root);
@@ -266,9 +266,18 @@ test('cover cache adopts native files, bounds storage and rejects unsafe/invalid
     assert.equal(await cache.adopt(oversizedName), undefined);
     await rm(path.join(root, oversizedName));
     const symlinkName = 'd'.repeat(64) + '.png';
-    await symlink(path.join(root, name), path.join(root, symlinkName));
-    assert.equal(await cache.adopt(symlinkName), undefined);
-    await rm(path.join(root, symlinkName));
+    let symlinkCreated = false;
+    try {
+      await symlink(path.join(root, name), path.join(root, symlinkName));
+      symlinkCreated = true;
+    } catch (error) {
+      if (!['EPERM', 'EACCES', 'ENOSYS'].includes(error?.code)) throw error;
+      t.diagnostic('当前环境无创建符号链接的权限，跳过符号链接拒绝断言');
+    }
+    if (symlinkCreated) {
+      assert.equal(await cache.adopt(symlinkName), undefined);
+      await rm(path.join(root, symlinkName));
+    }
     for (const url of [
       'file:///etc/passwd',
       'echo-player-cover://artwork/../secret',

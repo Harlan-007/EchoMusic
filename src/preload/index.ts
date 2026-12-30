@@ -1,3 +1,4 @@
+import type { AudioLaneOptions } from '../shared/audio';
 import { contextBridge, ipcRenderer, webFrame, webUtils } from 'electron';
 import { pluginResourcesNative, managePluginGrants } from './pluginResources';
 import log from 'electron-log/renderer';
@@ -64,7 +65,14 @@ import type {
 } from '../shared/audioSpectrum';
 import type { LogSettings } from '../shared/logging';
 import type { NetworkSettingsState, NetworkSettingsUpdateRequest } from '../shared/network';
+import type { NetworkIdentityPermissionState } from '../shared/domainAffinity';
 import type { PluginTcpNativeApi } from '../shared/pluginTcp';
+import type {
+  TouchpadFrame,
+  TouchpadStatus,
+  TouchpadSubscribeResult,
+  TouchpadSubscriptionHandle,
+} from '../shared/touchpad';
 import type {
   PluginBackupCreateResult,
   PluginBackupInspectResult,
@@ -99,7 +107,10 @@ import type {
 import type {
   CloudPickFilesResult,
   CloudPickMode,
-  CloudReadUploadFileDataResult,
+  CloudUploadCheckFileResult,
+  CloudUploadFileSnapshot,
+  CloudUploadReadPartResult,
+  CloudUploadScanResult,
 } from '../shared/cloud';
 import type {
   PluginAssetSourceResult,
@@ -184,7 +195,9 @@ import type {
   StorageHistoryAddListenTimePayload,
   StorageHistoryAddListenTimeResult,
   StorageHistoryEntry,
+  StorageHistoryFindGroupKeysPayload,
   StorageHistoryGetEntriesPayload,
+  StorageHistoryGroupKeyItem,
   StorageHistoryListenTotalResult,
   StorageHistoryRecordPlayPayload,
   StorageHistoryRemoveEntriesPayload,
@@ -327,6 +340,53 @@ const invokeWithPlainPayload = <T = unknown>(channel: string, ...args: unknown[]
   ipcRenderer.invoke(channel, ...args.map(toPlainIpcPayload)) as Promise<T>;
 
 let audioSpectrumSubscriptionSeq = 0;
+let touchpadSubscriptionSeq = 0;
+
+/** 插件原生触控板订阅：帧按订阅 id 分发，订阅失败时自动移除监听。 */
+const subscribeTouchpad = (
+  pluginId: string,
+  func: (frame: TouchpadFrame) => void,
+): TouchpadSubscriptionHandle => {
+  const subscriptionId = `touchpad-${Date.now()}-${++touchpadSubscriptionSeq}`;
+  let disposed = false;
+  const listener = (
+    _event: Electron.IpcRendererEvent,
+    frameSubscriptionId: string,
+    frame: TouchpadFrame,
+  ) => {
+    if (!disposed && frameSubscriptionId === subscriptionId) func(frame);
+  };
+  ipcRenderer.on('plugins:touchpad:frame', listener);
+  const ready = invokeWithPlainPayload<TouchpadSubscribeResult>('plugins:touchpad:subscribe', {
+    pluginId,
+    subscriptionId,
+  })
+    .catch((error: unknown) => ({
+      ok: false as const,
+      error: error instanceof Error ? error.message : String(error),
+    }))
+    .then((result) => {
+      if (!result.ok) ipcRenderer.removeListener('plugins:touchpad:frame', listener);
+      return result;
+    });
+  return {
+    ready,
+    setPaused: (paused: boolean) => {
+      if (disposed) return;
+      void invokeWithPlainPayload('plugins:touchpad:set-paused', { subscriptionId, paused }).catch(
+        () => {},
+      );
+    },
+    dispose: () => {
+      if (disposed) return;
+      disposed = true;
+      ipcRenderer.removeListener('plugins:touchpad:frame', listener);
+      void invokeWithPlainPayload('plugins:touchpad:unsubscribe', { subscriptionId }).catch(
+        () => {},
+      );
+    },
+  };
+};
 
 const sendWithPlainPayload = (channel: string, ...args: unknown[]) => {
   ipcRenderer.send(channel, ...args.map(toPlainIpcPayload));
@@ -403,6 +463,10 @@ contextBridge.exposeInMainWorld('electron', {
     readClipboard: () => ipcRenderer.invoke('share:read-clipboard') as Promise<string>,
     copyImageToClipboard: (dataUrl: string) =>
       ipcRenderer.invoke('share:copy-image-to-clipboard', dataUrl) as Promise<boolean>,
+    copyImageUrlToClipboard: (url: string) =>
+      ipcRenderer.invoke('share:copy-image-url-to-clipboard', url) as Promise<boolean>,
+    copyCommentContentToClipboard: (payload: { text: string; imageUrl: string }) =>
+      ipcRenderer.invoke('share:copy-comment-content-to-clipboard', payload) as Promise<boolean>,
     captureRectToClipboard: (rect: ShareCaptureRect) =>
       invokeWithPlainPayload<boolean>('share:capture-rect-to-clipboard', rect),
     onOpen: (func: (target: ShareTarget) => void) => {
@@ -480,6 +544,8 @@ contextBridge.exposeInMainWorld('electron', {
       params?: Record<string, any>;
       data?: any;
       headers?: Record<string, string>;
+      /** 可选：传入后可通过 api.cancel(requestId) 中止本次在途请求 */
+      requestId?: string;
     }) => {
       const data = config?.data;
       // 二进制 body（如听歌识曲 PCM）经 JSON 序列化会被破坏，需保留原始引用。
@@ -498,6 +564,8 @@ contextBridge.exposeInMainWorld('electron', {
       }
       return invokeWithPlainPayload('api:request', config);
     },
+    cancel: (requestId: string) =>
+      ipcRenderer.invoke('api:cancel', requestId) as Promise<{ ok: boolean }>,
   },
   cloud: {
     pickUploadFiles: (mode: CloudPickMode, multi?: boolean) =>
@@ -506,12 +574,20 @@ contextBridge.exposeInMainWorld('electron', {
         mode,
         multi ?? true,
       ) as Promise<CloudPickFilesResult>,
-    readUploadFileData: (filePath: string) =>
+    scanUploadFiles: (paths: string[], folder: boolean, manual: boolean, jobId: string) =>
       ipcRenderer.invoke(
-        'cloud:read-upload-file-data',
-        filePath,
-      ) as Promise<CloudReadUploadFileDataResult>,
-    clearUploadFiles: () => ipcRenderer.invoke('cloud:clear-upload-files') as Promise<{ ok: true }>,
+        'cloud:scan-upload-files',
+        paths,
+        folder,
+        manual,
+        jobId,
+      ) as Promise<CloudUploadScanResult>,
+    cancelUploadScan: (jobId: string) =>
+      ipcRenderer.invoke('cloud:cancel-upload-scan', jobId) as Promise<{ ok: boolean }>,
+    readUploadPart: (request: CloudUploadFileSnapshot & { part: number }) =>
+      ipcRenderer.invoke('cloud:read-upload-part', request) as Promise<CloudUploadReadPartResult>,
+    checkUploadFile: (request: CloudUploadFileSnapshot) =>
+      ipcRenderer.invoke('cloud:check-upload-file', request) as Promise<CloudUploadCheckFileResult>,
   },
   tray: {
     syncPlayback: (payload: {
@@ -838,6 +914,17 @@ contextBridge.exposeInMainWorld('electron', {
       invokeWithPlainPayload<LogSettings>('logging:update-settings', settings),
   },
   network: {
+    getIdentity: () => ipcRenderer.invoke('network:get-identity') as Promise<string | null>,
+    getIdentityPermission: () =>
+      ipcRenderer.invoke(
+        'network:get-identity-permission',
+      ) as Promise<NetworkIdentityPermissionState>,
+    requestIdentityPermission: () =>
+      ipcRenderer.invoke(
+        'network:request-identity-permission',
+      ) as Promise<NetworkIdentityPermissionState>,
+    openIdentityPermissionSettings: () =>
+      ipcRenderer.invoke('network:open-identity-permission-settings') as Promise<boolean>,
     get: () => ipcRenderer.invoke('network:get-settings') as Promise<NetworkSettingsState>,
     update: (request: NetworkSettingsUpdateRequest) =>
       invokeWithPlainPayload<NetworkSettingsState>('network:update-settings', request),
@@ -853,10 +940,28 @@ contextBridge.exposeInMainWorld('electron', {
   player: {
     getEmbeddedMetadata: (request: import('../shared/embeddedMetadata').EmbeddedMetadataRequest) =>
       invokeWithPlainPayload('player:get-embedded-metadata', request),
-    beginSourceChange: () => ipcRenderer.invoke('player:begin-source-change'),
-    load: (url: string, requestId?: number) => ipcRenderer.invoke('player:load', url, requestId),
-    loadMkvTrack: (url: string, trackId: number, requestId?: number) =>
-      ipcRenderer.invoke('player:load-mkv-track', url, trackId, requestId),
+    beginSourceChange: (lanes?: boolean) => ipcRenderer.invoke('player:begin-source-change', lanes),
+    loadLanes: (
+      urls: string[],
+      requestId?: number,
+      startPosition?: number,
+      options?: AudioLaneOptions,
+    ) => ipcRenderer.invoke('player:load-lanes', urls, requestId, startPosition, options),
+    attachLanes: (urls: string[], requestId?: number, options?: AudioLaneOptions) =>
+      ipcRenderer.invoke('player:attach-lanes', urls, requestId, options) as Promise<boolean>,
+    cancelLaneAttachment: (requestId?: number) =>
+      ipcRenderer.invoke('player:cancel-lane-attachment', requestId) as Promise<void>,
+    setStemBalance: (position: number) => ipcRenderer.invoke('player:set-stem-balance', position),
+    replaceLane: (slot: number, url: string) =>
+      ipcRenderer.invoke('player:replace-lane', slot, url),
+    setLaneVolume: (slot: number, volume: number) =>
+      ipcRenderer.invoke('player:set-lane-volume', slot, volume),
+    laneVolume: (slot: number) => ipcRenderer.invoke('player:lane-volume', slot),
+    getLaneState: (slot: number) => ipcRenderer.invoke('player:lane-state', slot),
+    load: (url: string, requestId?: number, startPosition?: number) =>
+      ipcRenderer.invoke('player:load', url, requestId, startPosition),
+    loadMkvTrack: (url: string, trackId: number, requestId?: number, startPosition?: number) =>
+      ipcRenderer.invoke('player:load-mkv-track', url, trackId, requestId, startPosition),
     switchSource: (url: string, trackId?: number | null) =>
       ipcRenderer.invoke('player:switch-source', url, trackId),
     beginNextSourcePreparation: () => ipcRenderer.invoke('player:begin-next-source-preparation'),
@@ -867,6 +972,9 @@ contextBridge.exposeInMainWorld('electron', {
       requestId: number,
       trackId?: number | null,
       normalizationGainDb?: number,
+      auxUrls?: string[] | null,
+      auxTrackIds?: number[] | null,
+      auxiliaryCandidateUrls?: string[][],
     ) =>
       ipcRenderer.invoke(
         'player:prepare-next-source',
@@ -874,6 +982,9 @@ contextBridge.exposeInMainWorld('electron', {
         requestId,
         trackId,
         normalizationGainDb,
+        auxUrls,
+        auxTrackIds,
+        ...(auxiliaryCandidateUrls !== undefined ? [auxiliaryCandidateUrls] : []),
       ),
     clearPreparedNextSource: () => ipcRenderer.invoke('player:clear-prepared-next-source'),
     commitPreparedNextSource: (transitionMs?: number) =>
@@ -909,6 +1020,7 @@ contextBridge.exposeInMainWorld('electron', {
       >,
     setNormalizationGain: (gainDb: number) =>
       ipcRenderer.invoke('player:set-normalization-gain', gainDb),
+    setOutputGainDb: (db: number) => ipcRenderer.invoke('player:set-output-gain-db', db),
     fade: (from: number, to: number, durationMs: number) =>
       ipcRenderer.invoke('player:fade', from, to, durationMs),
     cancelFade: () => ipcRenderer.invoke('player:cancel-fade'),
@@ -1249,6 +1361,11 @@ contextBridge.exposeInMainWorld('electron', {
     resources: pluginResourcesNative,
     manageGrants: managePluginGrants,
     list: () => ipcRenderer.invoke('plugins:list') as Promise<PluginListResult>,
+    touchpad: {
+      getStatus: (pluginId: string) =>
+        ipcRenderer.invoke('plugins:touchpad:status', pluginId) as Promise<TouchpadStatus>,
+      subscribe: subscribeTouchpad,
+    },
     backups: {
       create: (
         pluginId: string,
@@ -1813,6 +1930,11 @@ contextBridge.exposeInMainWorld('electron', {
       ) as Promise<StorageResetResult>,
     getHistoryEntries: (payload?: StorageHistoryGetEntriesPayload) =>
       invokeWithPlainPayload<StorageHistoryEntry[]>('storage:history:get-entries', payload ?? {}),
+    getHistoryGroupKeys: (payload: StorageHistoryFindGroupKeysPayload) =>
+      invokeWithPlainPayload<StorageHistoryGroupKeyItem[]>(
+        'storage:history:find-group-keys',
+        payload,
+      ),
     recordHistoryPlay: (payload: StorageHistoryRecordPlayPayload) =>
       invokeWithPlainPayload<StorageHistoryEntry | null>('storage:history:record-play', payload),
     addHistoryListenTime: (payload: StorageHistoryAddListenTimePayload) =>
@@ -1870,8 +1992,11 @@ contextBridge.exposeInMainWorld('electron', {
   output: {
     listTargets: () => ipcRenderer.invoke('output:list-targets'),
     refresh: () => ipcRenderer.invoke('output:refresh'),
-    connect: (targetId: string, pin?: string) =>
-      ipcRenderer.invoke('output:connect', targetId, pin),
+    connect: (
+      targetId: string,
+      pin?: string,
+      initialMedia?: { url: string; mime?: string; durationMs?: number },
+    ) => ipcRenderer.invoke('output:connect', targetId, pin, initialMedia),
     disconnect: () => ipcRenderer.invoke('output:disconnect'),
     setEnabled: (enabled: boolean) => ipcRenderer.invoke('output:set-enabled', enabled),
     setBrowsing: (open: boolean) => ipcRenderer.invoke('output:set-browsing', open),
@@ -1886,6 +2011,19 @@ contextBridge.exposeInMainWorld('electron', {
     }) => ipcRenderer.invoke('output:set-track-meta', meta),
     getSession: () => ipcRenderer.invoke('output:get-session'),
     clearRecords: () => ipcRenderer.invoke('output:clear-records'),
+    xiaomiAuthStatus: () => ipcRenderer.invoke('output:xiaomi-auth-status'),
+    xiaomiQrStart: () => ipcRenderer.invoke('output:xiaomi-qr-start'),
+    xiaomiQrPoll: (sessionId: string) => ipcRenderer.invoke('output:xiaomi-qr-poll', sessionId),
+    xiaomiQrCancel: (sessionId: string) => ipcRenderer.invoke('output:xiaomi-qr-cancel', sessionId),
+    xiaomiLoginPassToken: (payload: { userId?: string; passToken: string }) =>
+      ipcRenderer.invoke('output:xiaomi-login-pass-token', payload),
+    xiaomiLogout: () => ipcRenderer.invoke('output:xiaomi-logout'),
+    xiaomiGetPrefs: () => ipcRenderer.invoke('output:xiaomi-get-prefs'),
+    xiaomiSetPrefs: (prefs: {
+      forceUrlApi?: boolean;
+      lightUp?: boolean;
+      deliveryMode?: 'auto' | 'direct' | 'relay';
+    }) => ipcRenderer.invoke('output:xiaomi-set-prefs', prefs),
     onEvent: (func: (event: { type: string; payload?: unknown }) => void) => {
       const listener = (
         _event: Electron.IpcRendererEvent,

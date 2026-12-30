@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import { test } from 'node:test';
-import { buildSync, transformSync } from 'esbuild';
+import { build, buildSync, transformSync } from 'esbuild';
 import { parse, compileScript } from '@vue/compiler-sfc';
 import * as vue from 'vue';
 import { renderToString } from 'vue/server-renderer';
@@ -74,13 +74,47 @@ const pluginEntry = (options = {}) => ({
   title: '插件首页',
   ...options,
 });
-const baseLayout = (shortcutKeys) => ({ ...layout.emptySidebarLayout(), shortcutKeys });
+const baseLayout = (shortcutKeys) => ({
+  ...layout.emptySidebarLayout(),
+  shortcutDefaultsVersion: layout.SHORTCUT_DEFAULTS_VERSION,
+  shortcutKeys,
+});
 
 test('default cards are removable and minimum fallback does not reinsert both required cards', () => {
   assert.deepEqual(layout.normalizeShortcutKeys(['ranking']), ['ranking']);
   assert.deepEqual(layout.normalizeShortcutKeys(['explore', 'explore']), ['explore']);
   assert.deepEqual(layout.normalizeShortcutKeys([]), ['home']);
-  assert.deepEqual(layout.normalizeShortcutKeys(undefined), ['home', 'explore']);
+  assert.deepEqual(layout.normalizeShortcutKeys(undefined), [
+    'home',
+    'explore',
+    'playlist-categories',
+    'new-song',
+    'artist-recommendations',
+  ]);
+});
+
+test('saved shortcuts receive the migrated discovery entries once until defaults version is stamped', () => {
+  assert.deepEqual(layout.resolveShortcutKeys(['home', 'explore'], undefined), [
+    'home',
+    'explore',
+    'playlist-categories',
+    'new-song',
+    'artist-recommendations',
+  ]);
+  assert.deepEqual(
+    layout.resolveShortcutKeys(
+      ['home', 'explore', 'personal-fm', 'recommend'],
+      layout.SHORTCUT_DEFAULTS_VERSION,
+    ),
+    ['home', 'explore', 'personal-fm', 'recommend'],
+  );
+  assert.deepEqual(layout.resolveShortcutKeys(['home', 'explore', 'new-song'], undefined), [
+    'home',
+    'explore',
+    'new-song',
+    'playlist-categories',
+    'artist-recommendations',
+  ]);
 });
 
 test('home follows first card for builtins, resources and plugin actions without skipping it', async () => {
@@ -297,13 +331,13 @@ test('removing either default card leaves one and last visible card cannot be re
   );
   // Render the real grid and picker controls with component dependencies stubbed.
   let html = await renderToString(vue.createSSRApp(comp).component('Icon', passthrough));
-  assert.match(html, /shortcut-remove[^>]*aria-label="移除为您推荐"/);
-  assert.match(html, /shortcut-remove[^>]*aria-label="移除探索发现"/);
+  assert.match(html, /shortcut-remove[^>]*aria-label="移除歌曲推荐"/);
+  assert.match(html, /shortcut-remove[^>]*aria-label="移除推荐歌单"/);
   settings.sidebarLayout.shortcutKeys = ['explore'];
   html = await renderToString(vue.createSSRApp(comp).component('Icon', passthrough));
   assert.doesNotMatch(html, /shortcut-remove/);
-  assert.match(html, /探索发现（首页）/);
-  assert.match(html, /disabled[^>]*aria-label="至少保留一个入口：探索发现"/);
+  assert.match(html, /推荐歌单（首页）/);
+  assert.match(html, /disabled[^>]*aria-label="至少保留一个入口：推荐歌单"/);
   assert.doesNotMatch(html, /必留/);
 });
 
@@ -478,27 +512,71 @@ for (const collapsed of [false, true])
 
 test('home navigation redirects to current first page while actions keep their home host', async () => {
   let first = { path: '/main/ranking' };
-  const source = read('router/index.ts')
-    .replace(/import\('[^']+\.vue'\)/g, 'Promise.resolve({default:{}})')
-    .replace("await import('@/utils/sidebarHome')", 'await Promise.resolve(home)');
-  const api = evaluate(
-    source,
-    {
-      'vue-router': { ...vueRouter, createWebHashHistory: vueRouter.createMemoryHistory },
-      '@/composables/useSettingsDialog': {
-        openSettingsDialog() {},
-        settingsDialogOpen: vue.ref(false),
-      },
-    },
-    { home: { getSidebarHomeEntry: async () => first } },
-  );
-  await api.default.push('/main');
-  assert.equal(api.default.currentRoute.value.path, '/main/ranking');
+  // 直接加载生产 routes 与守卫模块（动态组件 import 保持外部引用不执行），不再替换源码字符串。
+  const loadModule = async (relativePath, stubs = {}) => {
+    const result = await build({
+      entryPoints: [`src/renderer/${relativePath}`],
+      bundle: true,
+      platform: 'node',
+      format: 'cjs',
+      write: false,
+      external: ['vue', 'vue-router'],
+      plugins: [
+        {
+          name: 'router-test-aliases',
+          setup(build) {
+            for (const key of Object.keys(stubs)) {
+              build.onResolve(
+                { filter: new RegExp(`^${key.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`) },
+                () => ({
+                  path: key,
+                  namespace: 'router-test-stub',
+                }),
+              );
+            }
+            build.onResolve({ filter: /\.vue$/ }, (args) => ({
+              path: args.path,
+              namespace: 'vue-stub',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'vue-stub' }, () => ({
+              contents: 'export default { name: "RouteStub" };',
+              loader: 'js',
+            }));
+            build.onLoad({ filter: /.*/, namespace: 'router-test-stub' }, (args) => ({
+              contents: stubs[args.path],
+              loader: 'js',
+            }));
+          },
+        },
+      ],
+    });
+    const mod = { exports: {} };
+    new Function('require', 'module', 'exports', result.outputFiles[0].text)(
+      require,
+      mod,
+      mod.exports,
+    );
+    return mod.exports;
+  };
+  const { routes } = await loadModule('router/routes.ts');
+  const { createMainRouteGuard } = await loadModule('router/guards.ts', {
+    '@/composables/useSettingsDialog':
+      'export const settingsDialogOpen = { value: false }; export const openSettingsDialog = () => { settingsDialogOpen.value = true; };',
+    '@/utils/sidebarHome':
+      'export const getSidebarHomeEntry = async () => ({ path: "/main/home" });',
+  });
+  const api = vueRouter.createRouter({
+    history: vueRouter.createMemoryHistory(),
+    routes,
+  });
+  api.beforeEach(createMainRouteGuard({ getSidebarHomeEntry: async () => first }));
+  await api.push('/main');
+  assert.equal(api.currentRoute.value.path, '/main/ranking');
   first = { onClick() {} };
-  await api.default.push('/main');
-  assert.equal(api.default.currentRoute.value.name, 'sidebar-home');
+  await api.push('/main');
+  assert.equal(api.currentRoute.value.name, 'sidebar-home');
   first = { path: '/main/explore' };
-  await api.default.push('/main/history');
-  await api.default.push('/main');
-  assert.equal(api.default.currentRoute.value.path, '/main/explore');
+  await api.push('/main/history');
+  await api.push('/main');
+  assert.equal(api.currentRoute.value.path, '/main/explore');
 });

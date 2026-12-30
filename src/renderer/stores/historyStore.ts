@@ -4,7 +4,7 @@ import type { Song } from '@/models/song';
 import { useUserStore } from '@/stores/user';
 import { resolveAccountId } from '@/utils/userSession';
 import type { StorageHistoryAddListenTimeResult, StorageHistoryEntry } from '../../shared/storage';
-import { resolveSongId } from '../../shared/historyStats';
+import { historyGroupKey } from '../../shared/historyStats';
 import { withoutEmbeddedMetadata } from '../../shared/embeddedMetadata';
 import { withoutSearchHighlights } from '../../shared/searchHighlight';
 import logger from '@/utils/logger';
@@ -63,13 +63,21 @@ const deepToRaw = <T>(value: T): T => {
   return raw as T;
 };
 
+/**
+ * 内存条目的身份/去重键：与历史分组共用 historyGroupKey，
+ * 保证私有插件源同号曲目与公开曲库曲目各自独立留存，不因 resolveSongId 同号而互相顶掉。
+ */
+const entryIdentityKey = (song: Song, fallbackKey = '') => historyGroupKey(song, fallbackKey);
+
 const upsertEntryAtTop = (
   current: LocalHistoryEntry[],
   entry: LocalHistoryEntry,
   maxEntries: number,
 ) => {
-  const targetId = resolveSongId(entry.song);
-  const filtered = current.filter((item) => resolveSongId(item.song) !== targetId);
+  const targetKey = entryIdentityKey(entry.song, entry.historyKey);
+  const filtered = current.filter(
+    (item) => entryIdentityKey(item.song, item.historyKey) !== targetKey,
+  );
   return [entry, ...filtered].slice(0, maxEntries);
 };
 
@@ -245,8 +253,9 @@ export const useHistoryStore = defineStore('history', () => {
     }
     promotedKey.value = null;
     const current = entries.value;
+    const targetKey = entryIdentityKey(entry.song, entry.historyKey);
     const existingIndex = current.findIndex(
-      (item) => resolveSongId(item.song) === resolveSongId(entry.song),
+      (item) => entryIdentityKey(item.song, item.historyKey) === targetKey,
     );
 
     if (existingIndex <= 0) {
@@ -276,8 +285,10 @@ export const useHistoryStore = defineStore('history', () => {
     if (!hydrated.value) await hydrate();
     if (requestGeneration !== generation) return;
     const now = Date.now();
-    const mxid = resolveSongId(song);
-    const existing = entries.value.find((entry) => resolveSongId(entry.song) === mxid);
+    const targetKey = entryIdentityKey(song);
+    const existing = entries.value.find(
+      (entry) => entryIdentityKey(entry.song, entry.historyKey) === targetKey,
+    );
 
     let stored: StorageHistoryEntry | null | undefined;
     try {
@@ -329,8 +340,10 @@ export const useHistoryStore = defineStore('history', () => {
     const lifetime = Number(result.totalListenedMs);
     if (Number.isFinite(lifetime) && lifetime >= 0) listenedTotalMs.value = lifetime;
     if (!result.updated) return;
-    const songId = resolveSongId(plain);
-    const entry = entries.value.find((item) => resolveSongId(item.song) === songId);
+    const targetKey = entryIdentityKey(plain);
+    const entry = entries.value.find(
+      (item) => entryIdentityKey(item.song, item.historyKey) === targetKey,
+    );
     if (!entry) return;
     // 优先采用存储层回传的权威总值，避免本地增量与并发写入漂移
     const total = Number(result.listenedMs);
@@ -386,6 +399,37 @@ export const useHistoryStore = defineStore('history', () => {
     }, EXIT_ANIM_MS);
   };
 
+  /**
+   * 合并历史删除本机记录（无退场动画）：等待存储层确认，失败时返回错误供上层重试。
+   * 只删除传入的 historyKey——删除期间同一首歌的新播放会生成新的 historyKey，不会被误删。
+   */
+  const removeStoredEntries = async (
+    historyKeys: string[],
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const keys = [...new Set(historyKeys.filter((key) => Boolean(key)))];
+    if (!keys.length) return { ok: true };
+    const storage = window.electron?.storage;
+    if (!storage?.removeHistoryEntries) return { ok: false, error: '本机播放历史暂不可用' };
+    const accountId = currentAccountId();
+    const requestGeneration = generation;
+    try {
+      const result = await storage.removeHistoryEntries({ accountId, historyKeys: keys });
+      if (result && (result as { ok?: boolean }).ok === false) {
+        return { ok: false, error: '本机播放历史删除失败' };
+      }
+    } catch (error) {
+      return {
+        ok: false,
+        error: error instanceof Error && error.message ? error.message : '本机播放历史删除失败',
+      };
+    }
+    if (requestGeneration === generation && currentAccountId() === accountId) {
+      const keySet = new Set(keys);
+      entries.value = entries.value.filter((entry) => !keySet.has(entry.historyKey));
+    }
+    return { ok: true };
+  };
+
   /** 获取全部条目（返回副本，避免外部修改响应式数组） */
   const getAllEntries = (): LocalHistoryEntry[] => [...entries.value];
 
@@ -413,6 +457,7 @@ export const useHistoryStore = defineStore('history', () => {
     clear,
     removeEntry,
     removeEntries,
+    removeStoredEntries,
     getAllEntries,
     getEntries,
   };

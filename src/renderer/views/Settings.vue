@@ -204,7 +204,6 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
     label: sectionTitles.wallpaper.label,
     order: 150,
     component: WallpaperSettingsSection,
-    visible: () => currentPlatform === 'win32',
     searchKeywords: [
       '动态歌词壁纸',
       '动态壁纸',
@@ -215,6 +214,10 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '显示器',
       '前台最大化',
       '节流',
+      'macOS',
+      'Linux',
+      'X11',
+      'Wayland',
     ],
   },
   {
@@ -236,6 +239,8 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       ...(currentPlatform === 'darwin'
         ? ['后台运行时在 Dock 栏中隐藏', '后台运行时在菜单栏中隐藏', '隐藏图标']
         : []),
+      ...(currentPlatform === 'win32' ? ['每日定时启动', '定时启动', '计划任务'] : []),
+      ...['每日定时退出', '定时退出', '自动退出'],
       ...(currentPlatform === 'win32' ? ['任务栏封面预览'] : []),
       ...(currentPlatform === 'win32' ? ['任务栏播放进度条'] : []),
     ],
@@ -296,6 +301,8 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '音量均衡',
       '参考响度',
       'LUFS',
+      '输出增益补偿',
+      'dB',
       '音效管理',
       '播放音效',
       '音效文件',
@@ -493,6 +500,11 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       '投放',
       'DLNA',
       'AirPlay',
+      '小米',
+      '小米音箱',
+      '小爱音箱',
+      'Xiaoai',
+      'passToken',
       '网络播放',
       '音箱',
       '电视',

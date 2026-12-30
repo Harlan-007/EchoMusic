@@ -1,18 +1,80 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, ref } from 'vue';
 import { useSettingStore } from '@/stores/setting';
+import { useToastStore } from '@/stores/toast';
+import logger from '@/utils/logger';
 import type { CloseBehavior } from '../../../../shared/app';
+import { isValidDailyLaunchTime, type DailyLaunchSettings } from '../../../../shared/dailyLaunch';
+import { isValidDailyQuitTime, type DailyQuitSettings } from '../../../../shared/dailyQuit';
 import Select from '@/components/ui/Select.vue';
 import Switch from '@/components/ui/Switch.vue';
 import { Icon } from '@iconify/vue';
 import SettingsSectionShell from './SettingsSectionShell.vue';
+import SettingsTimePicker from './SettingsTimePicker.vue';
 import { closeBehaviorOptions } from '../constants';
 import { iconPictureInPicture, iconSettings, iconPlayerPlay } from '@/icons';
 
 const settingStore = useSettingStore();
+const toastStore = useToastStore();
 const platform = window.electron?.platform;
 const isMac = computed(() => platform === 'darwin');
 const isWindows = computed(() => platform === 'win32');
+const isSavingDailyLaunch = ref(false);
+const isSavingDailyQuit = ref(false);
+
+const applyDailyLaunch = async (patch: Partial<DailyLaunchSettings>) => {
+  if (isSavingDailyLaunch.value) return;
+  isSavingDailyLaunch.value = true;
+  try {
+    const result = await settingStore.updateDailyLaunch(patch);
+    if (!result.ok) {
+      logger.warn('DailyLaunch', 'Failed to update daily launch setting', result.error);
+      toastStore.warning('更新每日定时启动失败，请稍后重试');
+    }
+  } finally {
+    isSavingDailyLaunch.value = false;
+  }
+};
+
+const handleDailyLaunchToggle = (enabled: boolean) => {
+  void applyDailyLaunch({ enabled: Boolean(enabled) });
+};
+
+const handleDailyLaunchTimeChange = (time: string) => {
+  if (!isValidDailyLaunchTime(time) || time === settingStore.dailyLaunch.time) {
+    return;
+  }
+  void applyDailyLaunch({ time });
+};
+
+const dailyLaunchDescription = computed(() =>
+  settingStore.autoLaunch && settingStore.dailyLaunch.enabled
+    ? '同时开启时每天只启动一次；登录没启动由定时启动补上'
+    : '每天按设定时间自动启动应用',
+);
+
+const applyDailyQuit = async (patch: Partial<DailyQuitSettings>) => {
+  if (isSavingDailyQuit.value) return;
+  isSavingDailyQuit.value = true;
+  try {
+    const result = await settingStore.updateDailyQuit(patch);
+    if (!result.ok) {
+      logger.warn('DailyQuit', 'Failed to update daily quit setting', result.error);
+      toastStore.warning('更新每日定时退出失败，请稍后重试');
+    }
+  } finally {
+    isSavingDailyQuit.value = false;
+  }
+};
+
+const handleDailyQuitToggle = (enabled: boolean) => {
+  void applyDailyQuit({ enabled: Boolean(enabled) });
+};
+
+const handleDailyQuitTimeChange = (time: string) => {
+  if (!isValidDailyQuitTime(time) || time === settingStore.dailyQuit.time) return;
+  void applyDailyQuit({ time });
+};
 </script>
 
 <template>
@@ -139,6 +201,50 @@ const isWindows = computed(() => platform === 'win32');
         v-model="settingStore.autoLaunch"
         @update:model-value="settingStore.syncAutoLaunch()"
       />
+    </div>
+    <template v-if="isWindows">
+      <div class="settings-divider"></div>
+      <div class="settings-item">
+        <div class="space-y-1">
+          <h3 class="font-semibold">每日定时启动</h3>
+          <p class="text-sm text-text-secondary">{{ dailyLaunchDescription }}</p>
+        </div>
+        <div class="flex shrink-0 items-center gap-3">
+          <SettingsTimePicker
+            :model-value="settingStore.dailyLaunch.time"
+            :disabled="!settingStore.dailyLaunch.enabled || isSavingDailyLaunch"
+            picker-label="每日定时启动时间"
+            @change="handleDailyLaunchTimeChange"
+          />
+          <Switch
+            :model-value="settingStore.dailyLaunch.enabled"
+            :disabled="isSavingDailyLaunch"
+            aria-label="每日定时启动"
+            @update:model-value="handleDailyLaunchToggle"
+          />
+        </div>
+      </div>
+    </template>
+    <div class="settings-divider"></div>
+    <div class="settings-item">
+      <div class="space-y-1">
+        <h3 class="font-semibold">每日定时退出</h3>
+        <p class="text-sm text-text-secondary">每天按设定时间自动退出应用</p>
+      </div>
+      <div class="flex shrink-0 items-center gap-3">
+        <SettingsTimePicker
+          :model-value="settingStore.dailyQuit.time"
+          :disabled="!settingStore.dailyQuit.enabled || isSavingDailyQuit"
+          picker-label="每日定时退出时间"
+          @change="handleDailyQuitTimeChange"
+        />
+        <Switch
+          :model-value="settingStore.dailyQuit.enabled"
+          :disabled="isSavingDailyQuit"
+          aria-label="每日定时退出"
+          @update:model-value="handleDailyQuitToggle"
+        />
+      </div>
     </div>
     <div class="settings-divider"></div>
     <div class="settings-item">

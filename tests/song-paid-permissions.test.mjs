@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 
 const compile = (path, mocks = {}) => {
   const module = { exports: {} };
@@ -68,11 +69,15 @@ const rights = {
 
 const setupResolver = (payload = rights, url = '', options = {}) => {
   const refreshed = [];
+  const privilegeCalls = [];
   const { createResolver, parseTrackMetadataFromPrivilege } = compile(
     '../src/renderer/stores/player/resolver.ts',
     {
       '@/api/music': {
-        getSongPrivilegeLite: async () => ({ status: 1, data: [payload] }),
+        getSongPrivilegeLite: async (...args) => {
+          privilegeCalls.push(args);
+          return { status: 1, data: [payload] };
+        },
         getSongUrl: options.getSongUrl ?? (async () => ({ status: 1, url: url ? [url] : [] })),
       },
       '@/utils/logger': { debug() {}, info() {}, warn() {} },
@@ -86,11 +91,16 @@ const setupResolver = (payload = rights, url = '', options = {}) => {
         transformPluginAudioSource: async (_context, source) => source,
       },
       '@/services/cloudAudioIndex': { getCloudAudioSourceForSong: async () => null },
+      '../../../shared/xiaomiCast': xiaomiShared,
       './utils': utils,
     },
   );
+  const state = {
+    audioEffect: options.audioEffect ?? 'none',
+    currentTrackId: String(favorite.mixsongid),
+  };
   const resolver = createResolver(
-    { audioEffect: 'none', currentTrackId: String(favorite.mixsongid) },
+    state,
     { refreshFavoriteSongIdentity: (track) => refreshed.push(track) },
     { defaultAudioQuality: options.quality ?? '128', compatibilityMode: true },
     {
@@ -99,7 +109,7 @@ const setupResolver = (payload = rights, url = '', options = {}) => {
       captureAccessRequest: () => () => true,
     },
   );
-  return { resolver, refreshed, parseTrackMetadataFromPrivilege };
+  return { resolver, refreshed, state, privilegeCalls, parseTrackMetadataFromPrivilege };
 };
 
 test('actual favorite media permission fields restore the paid tag and purchase failure hint', () => {
@@ -369,6 +379,71 @@ test('specific upstream and player causes take precedence without guessing VIP f
   );
 });
 
+test('user-visible playback notices strip IPC wrappers and never expose technical error shells', () => {
+  const vip = mapPlaylistSong({ ...favorite, media_pay_type: 3 });
+  for (const [error, expectedReason] of [
+    [
+      new Error(
+        "Error invoking remote method 'player:load': Error: 设备已断开，已暂停。请重连或切回本机",
+      ),
+      '设备已断开，已暂停。请重连或切回本机',
+    ],
+    [
+      new Error(
+        "Error: Error invoking remote method 'output:load': Error: Error invoking remote method 'player:load': Error: 音源暂时不可用\n    at invoke (/app/main.js:12:3)",
+      ),
+      '音源暂时不可用',
+    ],
+    [
+      new Error("Error invoking remote method 'player:load': Error: 网络异常 (ECONNRESET)"),
+      '网络连接异常',
+    ],
+    [
+      new Error('listen EADDRNOTAVAIL: address not available 192.168.31.178'),
+      '网络地址不可用，请检查网络后重试',
+    ],
+    ['AUTH_EXPIRED: 登录状态已失效，请重新登录', '登录状态已失效，请重新登录'],
+    ['AUTH_EXPIRED', '登录状态已失效，请重新登录'],
+  ]) {
+    assert.equal(
+      utils.resolvePlaybackNotice({ code: 'playback-failed', track: vip, error }).reason,
+      expectedReason,
+    );
+  }
+
+  // 含中文但夹带 HTML / JSON / 未剥净技术外壳的错误串不得原样展示，退回友好兜底文案。
+  for (const error of [
+    new Error(
+      "Error invoking remote method 'player:load': Error: 登录过期 <html><body>login</body></html>",
+    ),
+    new Error(
+      'Error invoking remote method \'player:load\': Error: 解析失败 {"code":-1,"msg":"bad"}',
+    ),
+    new Error(
+      "Error invoking remote method 'player:load': Error: TypeError: Cannot read properties of undefined",
+    ),
+  ]) {
+    const notice = utils.resolvePlaybackNotice({
+      code: 'audio-url-unavailable',
+      track: vip,
+      error,
+    });
+    assert.equal(notice.reason, '暂时无法获取可用音源');
+    assert.doesNotMatch(notice.reason, /Error invoking|TypeError|<html|\{"code"/);
+  }
+
+  assert.equal(
+    utils.cleanUserErrorMessage(
+      new Error("Error invoking remote method 'player:set-volume': Error: 音箱音量设置失败"),
+    ),
+    '音箱音量设置失败',
+  );
+  assert.equal(
+    utils.cleanUserErrorMessage(new Error('TypeError: x is undefined'), '操作失败，请稍后重试'),
+    '操作失败，请稍后重试',
+  );
+});
+
 test('requested-quality rights and explicit authorization override the song-level VIP badge', () => {
   const vip = mapPlaylistSong({ ...favorite, media_pay_type: 3 });
   const rejected = { status: 2 };
@@ -468,4 +543,139 @@ test('MV fallback rejection is visible alongside the original failure and automa
   });
   assert.match(notice.reason, /购买|权限/);
   assert.equal(notice.detail, `${reason}；3 秒后尝试下一首`);
+});
+
+test('indexed effect resolution reuses privilege data without touching the playback effect', async () => {
+  const calls = [];
+  const payload = {
+    ...rights,
+    relate_goods: [
+      ...rights.relate_goods,
+      { hash: 'ACCOMPANIMENTHASH000000000000000', quality: 'acappella', level: 2 },
+    ],
+  };
+  const e = setupResolver(payload, '', {
+    audioEffect: 'accompaniment',
+    getSongUrl: async (hash, quality, _ppage, options) => {
+      calls.push({ hash, quality, options });
+      if (quality === 'acappella') return { status: 1, url: ['https://audio.test/acc.mp3'] };
+      return { status: 1, url: ['https://audio.test/original.mp3'] };
+    },
+  });
+  const track = {
+    id: String(favorite.mixsongid),
+    hash: favorite.hash,
+    albumId: favorite.album_id,
+    albumAudioId: favorite.mixsongid,
+    relateGoods: [],
+  };
+  const original = await e.resolver.resolveAudioUrl(track, { effect: 'none', forceReload: true });
+  assert.equal(original.effect, 'none');
+  assert.equal(original.url, 'https://audio.test/original.mp3');
+  assert.equal(e.state.audioEffect, 'accompaniment');
+
+  const before = e.privilegeCalls.length;
+  const accompaniment = await e.resolver.resolveEffectSource(track, 'accompaniment', {
+    reuseRelateGoods: true,
+  });
+  assert.equal(accompaniment.effect, 'accompaniment');
+  assert.equal(accompaniment.url, 'https://audio.test/acc.mp3');
+  assert.equal(accompaniment.quality, '128');
+  assert.equal(accompaniment.sourceKind, 'catalog');
+  assert.equal(e.privilegeCalls.length, before);
+  const effectCall = calls.find((call) => call.quality === 'acappella');
+  assert.equal(effectCall.hash, 'ACCOMPANIMENTHASH000000000000000');
+  assert.equal(effectCall.options.albumAudioId, String(favorite.mixsongid));
+  assert.equal(e.state.audioEffect, 'accompaniment');
+});
+
+test('伴唱分轨解析只请求一次 acappella、零远程探测并保留主备 MKV 音轨', async () => {
+  const calls = [];
+  const probes = [];
+  const previousWindow = globalThis.window;
+  globalThis.window = {
+    electron: {
+      player: {
+        getTrackList: async (url) => {
+          probes.push(url);
+          return [
+            { id: 1, type: 'audio', title: '伴奏', codec: 'aac' },
+            { id: 2, type: 'audio', title: '人声', codec: 'aac' },
+          ];
+        },
+      },
+    },
+  };
+  try {
+    const payload = {
+      ...rights,
+      relate_goods: [
+        ...rights.relate_goods,
+        { hash: 'ACCOMPANIMENTHASH000000000000000', quality: 'acappella', level: 2 },
+      ],
+    };
+    const e = setupResolver(payload, '', {
+      getSongUrl: async (hash, quality, _ppage, options) => {
+        calls.push({ hash, quality, options });
+        return {
+          status: 1,
+          url: [
+            'https://audio.test/stems.mkv',
+            'https://backup.test/stems.mkv',
+            'https://audio.test/stems.mkv',
+          ],
+          volume: 0,
+        };
+      },
+    });
+    const track = {
+      id: '1',
+      hash: favorite.hash,
+      albumId: favorite.album_id,
+      albumAudioId: favorite.mixsongid,
+      relateGoods: [],
+    };
+    const stems = await e.resolver.resolveStemTracks(track);
+    assert.ok(stems.vocal && stems.accompaniment);
+    assert.equal(stems.vocal.effect, 'vocal');
+    assert.equal(stems.accompaniment.effect, 'accompaniment');
+    assert.equal(stems.vocal.audioTrackId, 2);
+    assert.equal(stems.accompaniment.audioTrackId, 1);
+    assert.equal(calls.filter((call) => call.quality === 'acappella').length, 1);
+    assert.deepEqual(probes, []);
+    for (const [effect, id] of [
+      ['vocal', 2],
+      ['accompaniment', 1],
+    ]) {
+      assert.deepEqual(stems[effect].sources, [
+        { url: 'https://audio.test/stems.mkv', audioTrackId: id },
+        { url: 'https://backup.test/stems.mkv', audioTrackId: id },
+      ]);
+      assert.deepEqual(stems[effect].urls, [
+        'https://audio.test/stems.mkv',
+        'https://backup.test/stems.mkv',
+      ]);
+    }
+    // 非 MKV 即使拥有 MKV 备用地址，也不能给主地址选择容器音轨。
+    const nonMkv = setupResolver(payload, '', {
+      getSongUrl: async () => ({
+        status: 1,
+        url: ['https://audio.test/stems.mp3', 'https://backup.test/stems.mkv'],
+      }),
+    });
+    const mixed = await nonMkv.resolver.resolveStemTracks({ ...track, relateGoods: [] });
+    for (const [effect, id] of [
+      ['vocal', 2],
+      ['accompaniment', 1],
+    ]) {
+      assert.equal(mixed[effect].audioTrackId, null);
+      assert.deepEqual(mixed[effect].sources, [
+        { url: 'https://audio.test/stems.mp3' },
+        { url: 'https://backup.test/stems.mkv', audioTrackId: id },
+      ]);
+    }
+    assert.deepEqual(probes, []);
+  } finally {
+    globalThis.window = previousWindow;
+  }
 });

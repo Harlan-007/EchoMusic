@@ -219,6 +219,12 @@ function setup({
           warn(...args) {
             logs.push(args);
           },
+          info(...args) {
+            logs.push(args);
+          },
+          debug(...args) {
+            logs.push(args);
+          },
         },
       },
     },
@@ -401,8 +407,55 @@ test('settings persist, clamp malformed inputs, and all mutations reject foreign
     { maxWidth: Infinity, fontSize: 999, playingDisplay: 'cover' },
   );
   assert.equal(s.settings.maxWidth, 400);
-  assert.equal(s.settings.fontSize, 22);
+  assert.equal(
+    s.settings.fontSize,
+    shared.MAX_TASKBAR_LYRIC_FONT_SIZE,
+    '持久化只做 11–48 范围校验，不按封面态截断到 22',
+  );
+  assert.equal(
+    shared.taskbarLyricEffectiveFontSize(s.settings),
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '封面态实际生效字号由读取侧夹取到 22',
+  );
+  assert.equal(set({ sender: { id: 1 } }, { fontSize: 36 }).settings.fontSize, 36);
   assert.equal(f.settings.taskbarLyric.playingDisplay, 'cover');
+  assert.equal(s.settings.singleLine, false);
+
+  const singleOnCover = set({ sender: { id: 1 } }, { singleLine: true });
+  assert.equal(singleOnCover.settings.singleLine, true);
+  assert.equal(singleOnCover.settings.fontSize, 36, '封面态持久化保留大字号偏好');
+  assert.equal(
+    shared.taskbarLyricEffectiveFontSize(singleOnCover.settings),
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '封面态即使开启单行也不放宽生效字号上限',
+  );
+  assert.equal(f.settings.taskbarLyric.singleLine, true);
+
+  const lyricsSingle = set({ sender: { id: 1 } }, { playingDisplay: 'lyrics' });
+  assert.equal(lyricsSingle.settings.singleLine, true);
+  assert.equal(lyricsSingle.settings.fontSize, 36);
+  const singleLargeFont = set({ sender: { id: 1 } }, { fontSize: 36 });
+  assert.equal(singleLargeFont.settings.fontSize, 36, '单行生效时允许保存 48 以内的大字号');
+  const hugeSingleFont = set({ sender: { id: 1 } }, { fontSize: 999 });
+  assert.equal(
+    hugeSingleFont.settings.fontSize,
+    shared.MAX_TASKBAR_LYRIC_FONT_SIZE,
+    '持久化字号统一夹取到 48',
+  );
+  set({ sender: { id: 1 } }, { fontSize: 36 });
+  const backToCover = set({ sender: { id: 1 } }, { playingDisplay: 'cover' });
+  assert.equal(backToCover.settings.fontSize, 36, '切回封面态后持久化仍保留大字号');
+  assert.equal(
+    shared.taskbarLyricEffectiveFontSize(backToCover.settings),
+    shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE,
+    '切回封面态后生效字号按两行上限显示',
+  );
+
+  const invalidSingle = set({ sender: { id: 1 } }, { singleLine: 'yes' });
+  assert.equal(invalidSingle.settings.singleLine, false, '非布尔单行开关回退默认值');
+  assert.equal(shared.normalizeTaskbarLyricSettings({}).singleLine, false, '单行模式默认关闭');
+  assert.equal(shared.MAX_TASKBAR_LYRIC_FONT_SIZE, 48);
+  assert.equal(shared.TASKBAR_TWO_LINE_MAX_FONT_SIZE, 22);
   assert.throws(
     () => f.handlers.get('taskbar-player:set-enabled')({ sender: { id: 1 } }, 'yes'),
     /state/,
@@ -439,6 +492,84 @@ test('redisplay requests a fresh native layout even if the existing window is en
   assert.equal(f.windows.length, 1);
   session.emit();
   assert.equal(f.windows[0].visible, true);
+  f.api.cleanupTaskbarPlayer();
+});
+test('redisplay rebuilds a hidden window whose session never produced a layout', async () => {
+  const f = setup();
+  await f.api.setTaskbarPlayerEnabled(true);
+  const firstWindow = f.windows[0];
+  assert.equal(firstWindow.visible, false);
+  // 原生会话创建后一直没有布局（例如工作线程未启动），点击重新显示要主动重建
+  f.advanceClock(2500);
+  await f.api.setTaskbarPlayerEnabled(true);
+  assert.equal(f.sessions[0].stopped, true);
+  assert.equal(f.windows.length, 2);
+  assert.equal(f.sessions.length, 2);
+  f.sessions[1].emit();
+  assert.equal(f.windows[1].visible, true);
+  // 关闭旧窗口排队的一次恢复回调不能再建第三个窗口
+  f.runScheduled();
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(f.windows.length, 2);
+  f.api.cleanupTaskbarPlayer();
+});
+test('redisplay rebuilds a hidden window after its native layout has gone stale', async () => {
+  const f = setup();
+  await f.api.setTaskbarPlayerEnabled(true);
+  f.sessions[0].emit({ ...layout(), available: false });
+  assert.equal(f.windows[0].visible, false);
+  f.advanceClock(6500);
+  await f.api.setTaskbarPlayerEnabled(true);
+  assert.equal(f.sessions[0].stopped, true);
+  assert.equal(f.windows.length, 2);
+  f.sessions[1].emit();
+  assert.equal(f.windows[1].visible, true);
+  f.api.cleanupTaskbarPlayer();
+});
+test('window hide and show transitions record their reasons in the log', async () => {
+  const f = setup();
+  await f.api.setTaskbarPlayerEnabled(true);
+  f.sessions[0].emit();
+  const shown = f.logs.find((args) => args[0] === '[TaskbarLyric] Window shown:');
+  assert.ok(shown, '窗口显示时记录日志');
+  assert.equal(shown[1].layoutAvailable, true);
+  f.sessions[0].emit({ ...layout(), available: false });
+  const hidden = f.logs.find(
+    (args) =>
+      args[0] === '[TaskbarLyric] Window hidden:' && args[1].reason === 'taskbar-unavailable',
+  );
+  assert.ok(hidden, '窗口消失时记录隐藏原因');
+  assert.equal(hidden[1].wasVisible, true);
+  f.main.isFullScreen = () => true;
+  f.sessions[0].emit();
+  const fullscreen = f.logs.find(
+    (args) => args[0] === '[TaskbarLyric] Window hidden:' && args[1].reason === 'main-fullscreen',
+  );
+  assert.ok(fullscreen, '主窗口全屏隐藏时同样记录原因');
+  f.api.cleanupTaskbarPlayer();
+});
+test('hidden lyric window is still monitored by heartbeat and rebuilt when its session dies', async () => {
+  const f = setup();
+  await f.api.setTaskbarPlayerEnabled(true);
+  const win = f.windows[0];
+  f.sessions[0].emit();
+  assert.equal(win.visible, true);
+  f.sessions[0].emit({ ...layout(), available: false });
+  assert.equal(win.visible, false);
+  // 隐藏期间会话不再产出布局：心跳仍需判定会话已死并重建窗口
+  for (let i = 0; i < 4; i += 1) {
+    f.advanceClock(2000);
+    f.runHeartbeat(1);
+  }
+  assert.equal(win.dead, true, '隐藏期间会话停止响应也要重建窗口');
+  for (let i = 0; i < 30 && f.sessions.length < 2; i += 1) {
+    f.runHeartbeat(1);
+    f.runScheduled();
+    await new Promise((resolve) => setImmediate(resolve));
+  }
+  assert.equal(f.sessions.length, 2, '隐藏窗口在会话失效后自动重建');
+  f.sessions[1].emit();
+  assert.equal(f.windows[1].visible, true);
   f.api.cleanupTaskbarPlayer();
 });
 test('external HWND destruction blocks late layout/visibility access and defers one replacement', async () => {

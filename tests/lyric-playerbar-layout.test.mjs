@@ -34,7 +34,10 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
   const track = vue.ref({ hash: 'A', name: 'Song' });
   const slots = hasBarrage ? { barrage: () => null } : {};
   const controls = {
-    player: vue.reactive({ playMode: 'sequential' }),
+    player: vue.reactive({
+      playMode: 'sequential',
+      abLoop: { available: false, enabled: false, startMs: -1, endMs: -1 },
+    }),
     isFavorite: vue.ref(false),
     favoriteAvailable: vue.ref(true),
     favoriteKnown: vue.ref(true),
@@ -91,9 +94,24 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
         visible: vue.ref(false),
         previewTime: vue.ref(0),
         previewPercent: vue.ref(0),
+        previewRow: vue.ref(-1),
+        previewAnchorX: vue.ref(null),
         handlePointerEnter() {},
         handlePointerMove() {},
         handlePointerLeave() {},
+      }),
+    },
+    '@/composables/useLyricSeekSnap': {
+      useLyricSeekSnap: () => ({
+        enabled: () => false,
+        resolveSnap: () => null,
+      }),
+    },
+    '@/composables/useSnappedSeek': {
+      useSnappedSeek: ({ progressValue }) => ({
+        sliderValue: progressValue,
+        commit() {},
+        pointerUp() {},
       }),
     },
     '@/components/player/ProgressPreviewTooltip': {
@@ -109,7 +127,8 @@ function fixture(t, hasBarrage = true, surface = 'lyric') {
         desktopLyricEnabled: vue.ref(false),
         desktopLyricHint: vue.ref('开启桌面歌词'),
         wallpaperHint: vue.ref('开启动态歌词壁纸'),
-        supported: true,
+        taskbarSupported: true,
+        wallpaperSupported: vue.ref(true),
         toggleTaskbar: () => {},
         toggleWallpaper: () => {},
         toggleDesktopLyric: () => {},

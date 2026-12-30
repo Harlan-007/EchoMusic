@@ -7,8 +7,13 @@ import { constants, createFmStore, queuePolicy } from './helpers/personal-fm.mjs
 import * as decisions from '../src/shared/playbackQueueDecision.ts';
 import * as execution from '../src/shared/playbackQueueExecution.ts';
 import * as transitions from '../src/shared/trackTransition.ts';
+import {
+  applyDomainAffinityFailure,
+  createDomainAffinityFailureRecorder,
+} from '../src/shared/domainAffinity.ts';
 import * as stateMachine from '../src/renderer/stores/player/stateMachine.ts';
 import * as embeddedMetadata from '../src/renderer/stores/player/embeddedMetadata.ts';
+import * as xiaomiShared from '../src/shared/xiaomiCast.ts';
 import { loadMvAudio } from './helpers/mv-audio.mjs';
 
 const code = transformSync(
@@ -59,6 +64,10 @@ function setup({
   seek,
   load,
   resolve,
+  resolveEffect,
+  resolveStems,
+  attach,
+  resumePosition = () => 0,
   fm = false,
   discover = false,
   replenish,
@@ -69,9 +78,15 @@ function setup({
   resolveMv = async () => null,
   captureMvSession = () => () => true,
   metadata = async () => null,
+  onDomainAffinityFailure,
+  handleOutputDeviceError,
+  outputProtocol,
   lyrics = { clear: noop, setLyric: noop, fetchLyrics: noop },
 } = {}) {
+  let currentOutputProtocol = outputProtocol ?? 'local';
   const calls = {
+    infos: [],
+    begins: 0,
     prepared: [],
     commits: [],
     cancelled: [],
@@ -83,6 +98,16 @@ function setup({
     adoptedLoudness: [],
     appliedLoudness: [],
     loads: [],
+    laneLoads: [],
+    laneAttachments: [],
+    laneCancels: 0,
+    balances: [],
+    loadOptions: [],
+    stemResolves: [],
+    audioResolves: [],
+    playbackNotices: [],
+    clearedNotices: [],
+    events: [],
     history: [],
     loops: [],
     resets: 0,
@@ -109,6 +134,8 @@ function setup({
     playMode: 'list',
     playbackRequestSeq: 1,
     audioEffect: 'none',
+    abLoop: { available: false, enabled: false, startMs: -1, endMs: -1 },
+    stemMixStream: null,
     currentAudioQualityOverride: null,
     sleepTimer: { deadline: null },
     playbackIntent: { seq: 1, phase: 'ready', shouldPlay: true },
@@ -134,6 +161,8 @@ function setup({
     playbackStallTimeout: 0,
     syncPreventSleep: noop,
     mvAudioFallbackEnabled: mvEnabled,
+    stemMixingEnabled: false,
+    stemBalance: 0,
   };
   let requestId = 0;
   const engine = {
@@ -146,24 +175,50 @@ function setup({
     reset: () => calls.resets++,
     setPlaybackRate: noop,
     setVolume: noop,
-    setSource: async (source) => {
+    setSource: async (source, options) => {
       calls.loads.push(source);
+      calls.loadOptions.push(options);
+      calls.events.push('source');
       if (load) await load(source);
       stateMachine.bindNativeTrackLoad(state, 200 + calls.loads.length);
       void manager.completeEmbeddedMetadata();
     },
+    setLanes: async (sources, options) => {
+      calls.laneLoads.push({ sources, options });
+      calls.loads.push(sources[0]?.url ?? sources[0]);
+      stateMachine.bindNativeTrackLoad(state, 200 + calls.loads.length);
+      void manager.completeEmbeddedMetadata();
+    },
+    attachLanes: async (sources, options) => {
+      calls.laneAttachments.push({ sources, options });
+      calls.events.push('attach');
+      return attach ? attach(sources, options) : true;
+    },
+    cancelLaneAttachment: () => calls.laneCancels++,
+    setStemBalance: async (balance) => calls.balances.push(balance),
     reloadSource: (source) => engine.setSource(source),
     play: async () => {
       calls.plays++;
+      calls.events.push('play');
     },
     pause: async () => {},
     seek: (time) => {
       calls.seeks.push(time);
       return seek ? seek(time) : Promise.resolve();
     },
-    beginNextSourcePreparation: () => (begin ? begin(++requestId) : Promise.resolve(++requestId)),
-    prepareNextSource: (source, id) => {
-      calls.prepared.push({ source, id, mode: settings.effectiveTrackTransitionMode });
+    beginNextSourcePreparation: () => {
+      calls.begins++;
+      return begin ? begin(++requestId) : Promise.resolve(++requestId);
+    },
+    prepareNextSource: (source, id, normalizationGainDb, auxSources, auxiliaryCandidateUrls) => {
+      calls.prepared.push({
+        source,
+        id,
+        normalizationGainDb,
+        auxSources,
+        auxiliaryCandidateUrls,
+        mode: settings.effectiveTrackTransitionMode,
+      });
       return prepare ? prepare(id) : Promise.resolve(100 + id);
     },
     clearPreparedNextSource: () => {
@@ -200,13 +255,14 @@ function setup({
   const module = { exports: {} };
   const dependencies = {
     '@/utils/logger': {
-      info: noop,
+      info: (...args) => calls.infos.push(args),
       warn: (...args) => calls.warnings.push(args),
       error: (...args) => calls.warnings.push(args),
     },
     '../../../shared/playbackQueueDecision': decisions,
     '../../../shared/playbackQueueExecution': execution,
     '../../../shared/trackTransition': transitions,
+    '../../../shared/xiaomiCast': xiaomiShared,
     '@/utils/song': { isPlayableSong: playable },
     '@/utils/player': { normalizePlayerErrorPayload: (error) => error },
     '@/utils/historySource': {
@@ -219,7 +275,12 @@ function setup({
       toRawSongList: (list) => [...list],
     },
     '../historyStore': {
-      useHistoryStore: () => ({ recordPlay: (song) => calls.history.push(song.id) }),
+      useHistoryStore: () => ({
+        recordPlay: (song) => {
+          calls.history.push(song.id);
+          calls.events.push('history');
+        },
+      }),
     },
     '../toast': {
       useToastStore: () => ({
@@ -232,6 +293,7 @@ function setup({
       buildMediaState: () => ({}),
       buildStoppedPlaybackState: () => ({}),
       findTrackById: (id, list) => list.find((song) => String(song.id) === String(id)),
+      normalizeEffect: (value) => value ?? 'none',
     },
     './queueAdvancePolicy': queuePolicy,
     './stateMachine': stateMachine,
@@ -240,7 +302,7 @@ function setup({
       // 归属过滤：桩里没有静音卡，直接透传队列推断出的 claim。
       activeResumeClaim: (_state, fromQueues) => fromQueues ?? null,
       resolveResumeEntry: () => 'single',
-      resolveResumePosition: () => 0,
+      resolveResumePosition: resumePosition,
       resumeClaimFromQueues: () => null,
       resumeOwnership: () => ({ artistIds: [], queueId: null }),
       resumeRecordForScope: () => undefined,
@@ -275,12 +337,31 @@ function setup({
     settings,
     lyrics,
     {
-      resolveAudioUrl: resolve ?? (async (song) => ({ url: `https://audio.test/${song.id}.flac` })),
+      resolveAudioUrl: async (song, options) => {
+        calls.audioResolves.push({ trackId: song.id, options });
+        return resolve ? resolve(song, options) : { url: `https://audio.test/${song.id}.flac` };
+      },
+      resolveStemTracks: async (song, options) => {
+        calls.stemResolves.push({ trackId: song.id, options });
+        return resolveStems
+          ? resolveStems(song, options)
+          : {
+              vocal: resolveEffect ? await resolveEffect(song, 'vocal') : null,
+              accompaniment: resolveEffect ? await resolveEffect(song, 'accompaniment') : null,
+            };
+      },
+      resolveEffectSource: resolveEffect ?? (async () => null),
       fetchClimaxMarks: noop,
     },
     { resetHistoryUploadState: noop },
-    noop,
-    noop,
+    (code, track, error) => calls.playbackNotices.push({ code, trackId: track?.id, error }),
+    (trackId) => calls.clearedNotices.push(trackId),
+    handleOutputDeviceError,
+    undefined,
+    undefined,
+    onDomainAffinityFailure,
+    undefined,
+    () => currentOutputProtocol,
   );
   const audioModule = { exports: {} };
   new Function('require', 'module', 'exports', audioCode)(
@@ -302,11 +383,321 @@ function setup({
     queue,
     calls,
     changeSettings,
+    setOutputProtocol: (protocol) => {
+      currentOutputProtocol = protocol;
+    },
     playlist,
     engine,
     fmStore,
   };
 }
+
+function affinitySource(urls = ['https://primary.test/audio']) {
+  return {
+    url: urls[0],
+    urls,
+    sourceKind: 'catalog',
+    domainAffinity: { networkKey: 'network-a', urls },
+  };
+}
+
+function affinityProbe() {
+  const failures = [];
+  return {
+    failures,
+    onDomainAffinityFailure: async (context, url, playbackKey, error) => {
+      failures.push({ context, url, playbackKey, error });
+    },
+  };
+}
+
+const affinityFailureKeys = (probe) =>
+  probe.failures.map(({ url, playbackKey }) => [url, playbackKey]);
+
+test('首源及多个备用失败逐个记录，成功候选不记录且加载代次独立', async () => {
+  const probe = affinityProbe();
+  const urls = ['primary', 'backup-one', 'backup-two', 'working'].map(
+    (domain) => `https://${domain}.test/audio`,
+  );
+  const error = { errorCode: 'decode', message: 'decode failed' };
+  const e = setup({
+    ...probe,
+    resolve: async () => affinitySource(urls),
+    load: async (source) => {
+      if (source.url !== urls[3]) throw error;
+    },
+  });
+  await e.manager.playTrack('a', e.queue.songs);
+  assert.deepEqual(
+    affinityFailureKeys(probe),
+    urls.slice(0, 3).map((url, i) => [url, `load:${i + 1}`]),
+  );
+  assert.equal(probe.failures[0].context, e.state.currentDomainAffinity);
+  assert.ok(probe.failures.every((failure) => failure.error === error));
+  assert.equal(e.state.domainAffinityAttemptSeq, 4);
+  assert.equal(e.state.currentAudioUrl, urls[3]);
+  assert.equal(e.state.enginePlayback.status, 'playing');
+});
+
+test('主备回退使用真实扣分器，同域名两个失败首次豁免、第二次扣1分', async () => {
+  let score = 5;
+  let failures = 0;
+  const urls = ['https://cdn.test/first', 'https://cdn.test/second', 'https://good.test/audio'];
+  const recorder = createDomainAffinityFailureRecorder(
+    async () => 'network-a',
+    (_network, domain) => {
+      assert.equal(domain, 'cdn.test');
+      const next = applyDomainAffinityFailure(score, failures);
+      score = next.score;
+      failures = next.failures;
+    },
+  );
+  const e = setup({
+    onDomainAffinityFailure: recorder,
+    resolve: async () => affinitySource(urls),
+    load: async (source) => {
+      if (source.url !== urls[2]) throw new Error('HTTP 403');
+    },
+  });
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.equal(failures, 2);
+  assert.equal(score, 4);
+  assert.equal(e.state.currentAudioUrl, urls[2]);
+});
+
+test('原生 error 与首源 Promise 拒绝共享恢复，备用加载期间不把旧错记到新地址', async () => {
+  const probe = affinityProbe();
+  const primary = deferMv();
+  const backup = deferMv();
+  const urls = ['https://primary.test/audio', 'https://backup.test/audio'];
+  const error = { errorCode: 'network', message: 'HTTP failed' };
+  const e = setup({
+    ...probe,
+    resolve: async () => affinitySource(urls),
+    load: (source) => (source.url === urls[0] ? primary.promise : backup.promise),
+  });
+  const playing = e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  const recovery = e.manager.recoverAudioSource({ error });
+  // 回调在换候选前同步捕获首源。
+  assert.deepEqual(affinityFailureKeys(probe), [[urls[0], 'load:1']]);
+  await flush();
+  assert.equal(e.state.currentAudioUrl, urls[1]);
+  assert.equal(e.manager.recoverAudioSource({ error }), recovery);
+  primary.reject(error);
+  await flush();
+  assert.deepEqual(affinityFailureKeys(probe), [[urls[0], 'load:1']]);
+  backup.resolve();
+  assert.equal(await recovery, true);
+  await playing;
+  assert.equal(e.calls.loads.length, 2);
+  assert.equal(e.state.enginePlayback.status, 'playing');
+});
+
+test('刷新未提交的新源错误不误扣当前旧源，真实备用失败仍独立记录', async () => {
+  const probe = affinityProbe();
+  const urls = ['https://old.test/audio', 'https://backup.test/audio'];
+  const e = setup({
+    ...probe,
+    resolve: async () => affinitySource(urls),
+    load: async (source) => {
+      if (source.url === urls[1]) throw new Error('decode failed');
+    },
+  });
+  await e.manager.playTrack('a', e.queue.songs);
+  await e.manager.recoverAudioSource({
+    error: new Error('decode failed'),
+    skipDomainAffinityFailure: true,
+  });
+  assert.deepEqual(affinityFailureKeys(probe), [[urls[1], 'load:2']]);
+});
+
+test('取消、输出设备、DSP 与 seek 错误不触发域名失败回调', async () => {
+  const probe = affinityProbe();
+  const e = setup({ ...probe, resolve: async () => affinitySource() });
+  await e.manager.playTrack('a', e.queue.songs);
+  for (const error of [
+    { errorCode: 'output-stream', message: 'decode failed' },
+    { errorCode: 'dsp', message: 'decode failed' },
+    { errorCode: 'seek', message: 'network failed' },
+    new Error('load audio source cancelled'),
+    new Error('load audio source superseded'),
+    new Error('output device timed out'),
+    new Error('DSP filter timed out'),
+    new Error('failed to seek decoder: network failed'),
+  ]) {
+    await e.manager.recoverAudioSource({ error });
+  }
+  assert.deepEqual(probe.failures, []);
+});
+
+test('备用候选非媒体错误及已处理的输出错误不记录该候选失败', async () => {
+  for (const handled of [false, true]) {
+    const probe = affinityProbe();
+    const urls = ['https://primary.test/audio', 'https://backup.test/audio'];
+    const e = setup({
+      ...probe,
+      resolve: async () => affinitySource(urls),
+      handleOutputDeviceError: handled ? async () => true : undefined,
+      load: async (source) => {
+        if (source.url === urls[1]) throw { errorCode: 'output-stream', message: 'output failed' };
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs);
+    await e.manager.recoverAudioSource({
+      error: { errorCode: 'decode', message: 'decode failed' },
+    });
+    assert.deepEqual(affinityFailureKeys(probe), [[urls[0], 'load:1']]);
+  }
+});
+
+test('云盘、插件、MV、缺失上下文及未获取音源均不参与失败记录', async () => {
+  for (const sourceKind of ['cloud', 'plugin', 'mv', 'catalog']) {
+    const probe = affinityProbe();
+    const e = setup({ ...probe, resolve: async () => affinitySource() });
+    await e.manager.playTrack('a', e.queue.songs);
+    e.state.currentResolvedSourceKind = sourceKind;
+    if (sourceKind === 'catalog') e.state.currentDomainAffinity = null;
+    await e.manager.recoverAudioSource({
+      error: { errorCode: 'decode', message: 'decode failed' },
+    });
+    assert.deepEqual(probe.failures, []);
+  }
+  const probe = affinityProbe();
+  const e = setup({ ...probe, resolve: async () => affinitySource() });
+  await e.manager.playTrack('a', e.queue.songs);
+  await e.manager.recoverAudioSource({
+    audioUrlUnavailable: true,
+    error: { errorCode: 'network', message: 'API timed out' },
+  });
+  assert.deepEqual(probe.failures, []);
+});
+
+test('预解析完整兜底只记录实际 reload 失败，不记录解析 API 或非媒体失败', async () => {
+  for (const failureStage of ['api', 'reload', 'seek']) {
+    const probe = affinityProbe();
+    const initial = affinitySource();
+    const refreshed = affinitySource(['https://refreshed.test/audio']);
+    const e = setup({
+      ...probe,
+      resolve: async () => {
+        if (failureStage === 'api') throw new Error('network API timed out');
+        return refreshed;
+      },
+      load: async (source) => {
+        if (source.url === refreshed.url && failureStage === 'seek')
+          throw new Error('failed to seek decoder: network timed out');
+        throw new Error('decode failed');
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs, {
+      preResolved: initial,
+      fallbackOnPreResolvedFailure: true,
+    });
+    assert.deepEqual(affinityFailureKeys(probe), [
+      [initial.url, 'load:1'],
+      ...(failureStage === 'reload' ? [[refreshed.url, 'load:2']] : []),
+    ]);
+    assert.equal(e.calls.loads.length, failureStage === 'api' ? 1 : 2);
+    assert.equal(e.calls.audioResolves.length, 1);
+  }
+});
+
+test('卡死重开同一地址开启独立加载代次，重复卡死及达到上限不再记录', async () => {
+  const probe = affinityProbe();
+  const source = affinitySource();
+  const e = setup({ ...probe, resolve: async () => source });
+  e.settings.playbackStallMaxAttempts = 2;
+  await e.manager.playTrack('a', e.queue.songs);
+  for (let i = 0; i < 2; i++) {
+    await e.manager.recoverFromStall(60);
+    await e.manager.recoverFromStall(60);
+    assert.equal(probe.failures.length, i + 1);
+    // 模拟原生进度恢复解除护栏；下一次真实卡死属于重新加载后的代次。
+    e.state.stallRecovering = false;
+  }
+  await e.manager.recoverFromStall(60);
+  assert.deepEqual(affinityFailureKeys(probe), [
+    [source.url, 'load:1'],
+    [source.url, 'load:2'],
+  ]);
+  assert.equal(e.state.domainAffinityAttemptSeq, 3);
+  assert.equal(e.calls.loads.length, 3);
+});
+
+test('卡死刷新只在新源实际 reload 失败时额外记录，不误扣 API 或 seek 错误', async () => {
+  for (const failureStage of ['api', 'reload', 'seek']) {
+    const probe = affinityProbe();
+    const initial = affinitySource();
+    const refreshed = affinitySource(['https://refreshed.test/audio']);
+    const e = setup({
+      ...probe,
+      resolve: async (_song, options) => {
+        if (!options?.forceReload) return initial;
+        if (failureStage === 'api') throw new Error('network API timed out');
+        return refreshed;
+      },
+      load: async (source) => {
+        if (source.url !== refreshed.url) return;
+        throw new Error(
+          failureStage === 'seek' ? 'failed to seek decoder: network timed out' : 'decode failed',
+        );
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs);
+    await e.manager.recoverFromStall(60);
+    assert.deepEqual(affinityFailureKeys(probe), [
+      [initial.url, 'load:1'],
+      ...(failureStage === 'reload' ? [[refreshed.url, 'load:2']] : []),
+    ]);
+    assert.equal(e.calls.loads.length, failureStage === 'api' ? 1 : 2);
+  }
+});
+
+test('定位、音质刷新或暂停期间的卡死事件不记录域名失败', async () => {
+  for (const pending of [
+    { nativeSeekActive: true },
+    { seekTargetTime: 60 },
+    { audioSourceRefreshRequestSeq: 2 },
+    {
+      playbackIntent: { seq: 1, phase: 'ready', shouldPlay: false },
+      enginePlayback: { status: 'paused' },
+    },
+  ]) {
+    const probe = affinityProbe();
+    const e = setup({ ...probe, resolve: async () => affinitySource() });
+    await e.manager.playTrack('a', e.queue.songs);
+    Object.assign(e.state, pending);
+    await e.manager.recoverFromStall(60);
+    assert.deepEqual(probe.failures, []);
+    assert.equal(e.calls.loads.length, 1);
+  }
+});
+
+test('失败记录悬而未决、拒绝或同步抛错均不阻塞备用起播', async () => {
+  for (const mode of ['pending', 'reject', 'throw']) {
+    const pending = deferMv();
+    const urls = ['https://primary.test/audio', 'https://backup.test/audio'];
+    let recorded = 0;
+    const e = setup({
+      resolve: async () => affinitySource(urls),
+      load: async (source) => {
+        if (source.url === urls[0]) throw new Error('decode failed');
+      },
+      onDomainAffinityFailure: () => {
+        recorded++;
+        if (mode === 'throw') throw new Error('record failed');
+        return mode === 'pending' ? pending.promise : Promise.reject(new Error('record failed'));
+      },
+    });
+    await e.manager.playTrack('a', e.queue.songs);
+    assert.equal(recorded, 1);
+    assert.equal(e.calls.loads.length, 2);
+    assert.equal(e.state.enginePlayback.status, 'playing');
+    pending.resolve();
+  }
+});
 
 test('single repeat applies every transition mode to the same track across consecutive rounds', async () => {
   for (const mode of ['gapless', 'fade', 'automix-basic', 'automix-pro']) {
@@ -362,13 +753,16 @@ test('random playback prepares a stable next song without consuming the shuffle 
     assert.deepEqual([...e.state.shuffleQueue], originalQueue, mode);
     assert.deepEqual([...e.state.shufflePlayed], [0], mode);
     assert.deepEqual([...e.state.shuffleHistory], [], mode);
+    const attemptBefore = Number(e.state.domainAffinityAttemptSeq) || 0;
     assert.equal(e.manager.activateGaplessPreparedTransition(101), true, mode);
+    assert.equal(e.state.domainAffinityAttemptSeq, attemptBefore + 1, '预加载转正开启独立失败代次');
     assert.equal(e.state.currentTrackId, targetId, mode);
     assert.deepEqual([...e.state.shuffleQueue], originalQueue.slice(1), mode);
     assert.deepEqual([...e.state.shufflePlayed], [0, targetIndex], mode);
     assert.deepEqual([...e.state.shuffleHistory], ['a'], mode);
     assert.equal(e.calls.loads.length, 0, mode);
     assert.equal(e.manager.activateGaplessPreparedTransition(101), true, mode);
+    assert.equal(e.state.domainAffinityAttemptSeq, attemptBefore + 1, '重复转正事件不重复开启代次');
     assert.deepEqual([...e.state.shuffleHistory], ['a'], mode);
   }
 });
@@ -886,6 +1280,17 @@ test('a rapid seek to EOF does not inherit the previous seek end-suppression fla
   assert.equal(e.state.recentSeekIgnoreEnd, true);
   await e.manager.seek(100);
   assert.equal(e.state.recentSeekIgnoreEnd, false);
+});
+
+test('high playback rate scales remaining wall time so near-EOF seeks do not suppress ended', async () => {
+  const e = setup({ timers: manualTimers() });
+  e.state.playbackRate = 4;
+  // 总时长 100s，seek 到 97.9s 仅剩 2.1s 曲目时长；4x 倍速下墙钟仅剩 0.525s，不可吞掉 EOF
+  await e.manager.seek(97.9);
+  assert.equal(e.state.recentSeekIgnoreEnd, false);
+  // 4x 倍速下距结尾 10s（墙钟 2.5s >= 2s）仍保留防抖窗口
+  await e.manager.seek(90);
+  assert.equal(e.state.recentSeekIgnoreEnd, true);
 });
 
 test('seek rejection ends the UI lifecycle without launching background preparation', async () => {
@@ -1597,11 +2002,12 @@ const resolvedMv = (urls = ['https://mv.test/official.mp4']) => ({
   loudness: null,
 });
 const deferMv = () => {
-  let resolve;
-  const promise = new Promise((done) => {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => {
     resolve = done;
+    reject = fail;
   });
-  return { promise, resolve };
+  return { promise, resolve, reject };
 };
 
 test('MV fallback is off by default and URL unavailability keeps the existing failure state', async () => {
@@ -1949,4 +2355,793 @@ test('stop releases the displayed embedded lyric along with the active snapshot'
   e.manager.stop();
   assert.equal(e.state.currentTrackSnapshot, null);
   assert.equal(clears, 1);
+});
+
+const ktvOriginalSource = (song) => ({
+  url: `https://audio.test/${song.id}.flac`,
+  effect: 'none',
+  quality: 'flac',
+  loudness: null,
+  sourceKind: 'catalog',
+});
+const ktvAccompanimentSource = (song) => ({
+  url: `https://audio.test/${song.id}-acc.mp3`,
+  effect: 'accompaniment',
+  quality: 'flac',
+  loudness: null,
+  sourceKind: 'catalog',
+});
+
+const ktvStems = (song) => ({
+  vocal: {
+    url: `https://audio.test/${song.id}-stems.mkv`,
+    audioTrackId: 2,
+    effect: 'vocal',
+    sourceKind: 'catalog',
+  },
+  accompaniment: {
+    url: `https://audio.test/${song.id}-stems.mkv`,
+    audioTrackId: 1,
+    effect: 'accompaniment',
+    sourceKind: 'catalog',
+  },
+});
+const deferredStem = () => {
+  let resolve, reject;
+  const promise = new Promise((done, fail) => {
+    resolve = done;
+    reject = fail;
+  });
+  return { promise, resolve, reject };
+};
+
+for (const stage of ['resolve', 'attach']) {
+  test(`冷起播从 41 秒恢复，分轨 ${stage} 挂起不阻塞原声播放、ready 或历史`, async () => {
+    const stems = deferredStem();
+    const attachment = deferredStem();
+    const e = setup({
+      resumePosition: (_state, id) => {
+        assert.equal(id, 'a');
+        return 41;
+      },
+      resolve: ktvOriginalSource,
+      resolveStems: (song) => (stage === 'resolve' ? stems.promise : ktvStems(song)),
+      attach: () => attachment.promise,
+    });
+    e.settings.stemMixingEnabled = true;
+    e.settings.stemBalance = -0.25;
+    e.state.currentTrackId = null;
+    e.state.currentTrackSnapshot = null;
+    e.state.currentTime = 0;
+    let committed = false;
+    const playback = e.manager.playTrack('a', e.queue.songs).then(() => (committed = true));
+    await flush();
+    assert.equal(committed, true, '原声起播不应等待分轨');
+    await playback;
+    assert.deepEqual(e.calls.loadOptions, [{ force: true, startPosition: 41 }]);
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.state.currentTime, 41);
+    assert.equal(e.state.playbackIntent.phase, 'ready');
+    assert.equal(e.state.enginePlayback.status, 'playing');
+    assert.deepEqual(e.calls.history, ['a']);
+    assert.equal(e.state.stemMixStream, null);
+    assert.deepEqual(e.calls.seeks, []);
+    assert.equal(e.calls.stemResolves.length, 1);
+    const nativeSeq = e.state.nativeTrackSeq;
+    await e.manager.prepareGaplessNext();
+    assert.equal(e.calls.prepared.length, 0, '附加挂起期间不准备下一首过渡');
+    e.settings.stemBalance = 0.4;
+    stems.resolve(ktvStems(e.queue.songs[0]));
+    await flush();
+    assert.equal(e.calls.laneAttachments.length, 1);
+    assert.equal(e.calls.laneAttachments[0].options.balance, stage === 'resolve' ? 0.4 : -0.25);
+    e.settings.stemBalance = -0.8;
+    attachment.resolve(true);
+    await flush();
+    assert.equal(e.state.stemMixStream?.trackId, 'a');
+    assert.deepEqual(e.calls.balances, [-0.8]);
+    assert.equal(e.state.nativeTrackSeq, nativeSeq);
+    assert.equal(e.state.currentTime, 41);
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.calls.laneLoads.length, 0);
+    assert.deepEqual(e.calls.history, ['a']);
+  });
+}
+
+for (const failure of ['解析拒绝', '缺少分轨', '附加失败', '附加拒绝', '附加超时']) {
+  test(`伴唱${failure}只反馈不可用，原声不重载、不进入失败状态`, async () => {
+    const e = setup({
+      resolve: ktvOriginalSource,
+      resolveStems: async (song) => {
+        if (failure === '解析拒绝') throw new Error('stem lookup failed');
+        return failure === '缺少分轨' ? { vocal: null, accompaniment: null } : ktvStems(song);
+      },
+      attach: async (_sources, options) => {
+        assert.equal(options.timeoutMs, 15000);
+        if (failure === '附加拒绝') throw new Error('decode failed');
+        if (failure === '附加超时') throw new Error('lane attachment timed out');
+        return false;
+      },
+    });
+    e.settings.stemMixingEnabled = true;
+    e.settings.autoNext = true;
+    await e.manager.playTrack('a', e.queue.songs);
+    await flush();
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.laneLoads.length, 0);
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.state.nativeTrackSeq, 201);
+    assert.equal(e.state.stemMixStream, null);
+    assert.equal(e.state.playbackIntent.phase, 'ready');
+    assert.equal(e.state.playbackIntent.shouldPlay, true);
+    assert.equal(e.state.enginePlayback.status, 'playing');
+    assert.equal(e.state.lastError, null);
+    assert.equal(e.state.autoNextTimer, null);
+    assert.deepEqual(e.calls.history, ['a']);
+    assert.deepEqual(e.calls.balances, []);
+    assert.deepEqual(
+      e.calls.playbackNotices.map(({ code }) => code),
+      ['stem-mix-unavailable'],
+    );
+  });
+}
+
+for (const stage of ['resolve', 'attach']) {
+  for (const action of ['切歌', '关闭', 'stop', 'seek']) {
+    test(`分轨 ${stage} 挂起后${action}，迟到结果不能附加或标记旧请求`, async () => {
+      const stems = deferredStem();
+      const attachments = [];
+      const seeking = deferredStem();
+      const e = setup({
+        resolve: ktvOriginalSource,
+        resolveStems: (song) =>
+          song.id === 'a' && stage === 'resolve' ? stems.promise : ktvStems(song),
+        attach: () => {
+          const pending = deferredStem();
+          attachments.push(pending);
+          return pending.promise;
+        },
+        seek: () => seeking.promise,
+        timers: manualTimers(),
+      });
+      e.settings.stemMixingEnabled = true;
+      await e.manager.playTrack('a', e.queue.songs);
+      await flush();
+      const old = e.manager.prepareStemMix(e.queue.songs[0]);
+      const cancelled = e.calls.laneCancels;
+      let seek;
+      if (action === '切歌') await e.manager.playTrack('b', e.queue.songs);
+      if (action === '关闭') {
+        e.settings.stemMixingEnabled = false;
+        e.manager.cancelStemMixPreparation();
+      }
+      if (action === 'stop') e.manager.stop();
+      if (action === 'seek') seek = e.manager.seek(50);
+      await flush();
+      assert.ok(e.calls.laneCancels > cancelled);
+      stems.resolve(ktvStems(e.queue.songs[0]));
+      if (stage === 'attach') attachments[0].resolve(true);
+      assert.equal(await old, false);
+      await flush();
+      assert.equal(e.state.stemMixStream, null);
+      assert.deepEqual(e.calls.balances, []);
+      assert.deepEqual(e.calls.playbackNotices, []);
+      const oldAttachments = e.calls.laneAttachments.filter(({ sources }) =>
+        sources[0].url.includes('/a-stems'),
+      );
+      assert.equal(oldAttachments.length, stage === 'attach' ? 1 : 0);
+      if (action === 'seek') {
+        assert.equal(e.state.seekTargetTime, 50);
+        assert.deepEqual(e.calls.seeks, [50]);
+        seeking.resolve();
+        await seek;
+        await flush();
+        assert.equal(e.calls.laneAttachments.length, stage === 'attach' ? 2 : 1);
+        attachments.at(-1).resolve(true);
+        await flush();
+        assert.equal(e.state.stemMixStream?.trackId, 'a', 'seek 完成后独立重试附加');
+        assert.equal(e.state.currentTime, 50);
+        assert.equal(e.calls.loads.length, 1);
+        assert.equal(e.state.nativeTrackSeq, 201);
+      } else if (action === '切歌') {
+        attachments.at(-1).resolve(true);
+        await flush();
+        assert.equal(e.state.stemMixStream?.trackId, 'b');
+        assert.equal(e.state.currentTrackId, 'b');
+        assert.equal(e.calls.loads.length, 2);
+        assert.equal(e.state.nativeTrackSeq, 202);
+      } else {
+        assert.equal(e.calls.loads.length, 1);
+        if (action === 'stop') assert.equal(e.state.enginePlayback.status, 'stopped');
+        else assert.equal(e.state.enginePlayback.status, 'playing');
+      }
+    });
+  }
+}
+
+for (const stage of ['resolve', 'attach']) {
+  test(`重复 ensure 在分轨 ${stage} 阶段 singleflight，成功后不重复附加`, async () => {
+    const stems = deferredStem();
+    const attachment = deferredStem();
+    const e = setup({
+      resolve: ktvOriginalSource,
+      resolveStems: (song) => (stage === 'resolve' ? stems.promise : ktvStems(song)),
+      attach: () => attachment.promise,
+    });
+    e.settings.stemMixingEnabled = true;
+    await e.manager.playTrack('a', e.queue.songs);
+    await flush();
+    const first = e.manager.prepareStemMix(e.queue.songs[0]);
+    const second = e.manager.prepareStemMix(e.queue.songs[0]);
+    assert.equal(first, second);
+    stems.resolve(ktvStems(e.queue.songs[0]));
+    await flush();
+    assert.equal(e.calls.stemResolves.length, 1);
+    assert.equal(e.calls.laneAttachments.length, 1);
+    attachment.resolve(true);
+    assert.equal(await first, true);
+    assert.equal(await second, true);
+    assert.equal(await e.manager.prepareStemMix(e.queue.songs[0]), true);
+    assert.equal(e.calls.laneAttachments.length, 1);
+    assert.equal(e.calls.loads.length, 1);
+  });
+}
+
+for (const kind of ['cloud', 'preResolved']) {
+  test(`${kind} 起播保持单路，不解析或附加分轨`, async () => {
+    const e = setup({ resolve: ktvOriginalSource, resolveStems: ktvStems });
+    e.settings.stemMixingEnabled = true;
+    if (kind === 'cloud') e.queue.songs[0].source = 'cloud';
+    await e.manager.playTrack('a', e.queue.songs, {
+      ...(kind === 'preResolved' ? { preResolved: ktvOriginalSource(e.queue.songs[0]) } : {}),
+    });
+    await flush();
+    assert.equal(e.calls.loads.length, 1);
+    assert.equal(e.calls.plays, 1);
+    assert.equal(e.calls.stemResolves.length, 0);
+    assert.equal(e.calls.laneAttachments.length, 0);
+    assert.equal(e.state.stemMixStream, null);
+  });
+}
+
+for (const invalidation of [
+  { playbackRequestSeq: 99 },
+  { currentTrackId: 'b' },
+  { audioEffect: 'vocal' },
+  { currentResolvedAudioEffect: 'vocal' },
+  { currentResolvedSourceKind: 'cloud' },
+  { awaitingTrackLoad: true },
+  { nativeSeekActive: true },
+  { seekTargetTime: 50 },
+]) {
+  test(`ensure 门禁拒绝 ${Object.keys(invalidation)[0]} 不匹配的会话`, async () => {
+    const e = setup({ resolve: ktvOriginalSource, resolveStems: ktvStems });
+    await e.manager.playTrack('a', e.queue.songs);
+    const requestSeq = e.state.playbackRequestSeq;
+    e.settings.stemMixingEnabled = true;
+    Object.assign(e.state, invalidation);
+    assert.equal(await e.manager.prepareStemMix(e.queue.songs[0], requestSeq), false);
+    assert.equal(e.calls.stemResolves.length, 0);
+    assert.equal(e.calls.laneAttachments.length, 0);
+    assert.equal(e.calls.loads.length, 1);
+  });
+}
+
+test('伴唱附加和下一首过渡从 resolver 保留每槽全部主备候选及各自音轨', async () => {
+  const candidatesFor = (id) => [
+    `https://audio.test/${id}-stems.mkv`,
+    `https://backup.test/${id}-stems.mkv`,
+    `https://backup2.test/${id}-stems.mkv`,
+  ];
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveStems: async (song) =>
+      Object.fromEntries(
+        ['vocal', 'accompaniment'].map((effect) => {
+          const urls = candidatesFor(song.id);
+          const sources = urls.map((url) => ({ url, audioTrackId: effect === 'vocal' ? 2 : 1 }));
+          return [
+            effect,
+            {
+              url: urls[0],
+              urls: [...urls, urls[1]],
+              source: sources[0],
+              sources,
+              effect,
+              sourceKind: 'catalog',
+            },
+          ];
+        }),
+      ),
+  });
+  e.settings.stemMixingEnabled = true;
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.deepEqual(e.calls.laneAttachments[0].options.candidateUrls, [
+    candidatesFor('a'),
+    candidatesFor('a'),
+  ]);
+  assert.equal(e.calls.laneAttachments[0].options.timeoutMs, 28000, '每个备用地址都有下载预算');
+  assert.deepEqual(
+    e.calls.laneAttachments[0].sources.map((source) => source.audioTrackId),
+    [2, 1],
+  );
+  e.state.currentTime = 80;
+  e.state.duration = 100;
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.deepEqual(e.calls.prepared[0].auxiliaryCandidateUrls, [
+    candidatesFor('b'),
+    candidatesFor('b'),
+  ]);
+  assert.deepEqual(e.calls.prepared[0].auxSources, [
+    { url: candidatesFor('b')[0], audioTrackId: 2 },
+    { url: candidatesFor('b')[0], audioTrackId: 1 },
+  ]);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.laneLoads.length, 0);
+});
+
+test('伴唱先加载原声并提交播放，再附加同一 MKV 的人声和伴奏且不增加主轨序号', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-stems.mkv`,
+            audioTrackId: effect === 'vocal' ? 2 : 1,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.settings.stemBalance = 0.25;
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.laneAttachments.length, 1);
+  assert.deepEqual(
+    e.calls.laneAttachments[0].sources.map((source) => [source.url, source.audioTrackId ?? null]),
+    [
+      ['https://audio.test/a-stems.mkv', 2],
+      ['https://audio.test/a-stems.mkv', 1],
+    ],
+  );
+  assert.deepEqual(e.calls.laneAttachments[0].options, {
+    balance: 0.25,
+    timeoutMs: 15000,
+    candidateUrls: [['https://audio.test/a-stems.mkv'], ['https://audio.test/a-stems.mkv']],
+  });
+  assert.deepEqual(e.calls.balances, [0.25]);
+  assert.deepEqual(e.calls.events, ['source', 'play', 'history', 'attach']);
+  assert.equal(e.state.nativeTrackSeq, 201);
+  assert.equal(e.calls.audioResolves.length, 1);
+  assert.deepEqual(e.calls.audioResolves[0].options, { effect: 'none' });
+  assert.equal(e.state.stemMixStream?.trackId, 'a');
+  assert.equal(e.state.currentResolvedAudioEffect, 'none');
+});
+
+test('伴唱混音缺少分轨时回退原声单路且不开启混音状态', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'accompaniment' ? ktvAccompanimentSource(song) : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  await e.manager.playTrack('a', e.queue.songs);
+  await flush();
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.state.stemMixStream, null);
+  assert.equal(e.state.currentResolvedAudioEffect, 'none');
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/a.flac');
+});
+
+test('三路过渡候选全部失败后不重复下载，准备上下文变化时允许重试', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveStems: async (song) => ktvStems(song),
+    prepare: async () => null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1);
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1, '同一失败上下文不能逐帧重试所有候选');
+  e.state.playbackRequestSeq++;
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 2, '新的播放代次不沿用旧失败标记');
+});
+
+test('伴唱混音会话下准备过渡会携带下一首分轨并在边界激活时恢复混音标记', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-stems.mkv`,
+            audioTrackId: effect === 'vocal' ? 2 : 1,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1);
+  assert.deepEqual(e.calls.prepared[0].auxSources, [
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 2 },
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 1 },
+  ]);
+  assert.equal(e.manager.activateGaplessPreparedTransition(101), true);
+  assert.equal(e.state.currentTrackId, 'b');
+  assert.equal(e.state.stemMixStream?.trackId, 'b');
+  // 过渡由原生接管三路分轨，不再触发渲染层完整重载
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.loads.length, 0);
+});
+
+for (const mode of ['gapless', 'fade', 'automix-basic', 'automix-pro']) {
+  test(`连续 ${mode} 自然过渡保留同一 MKV 中的人声和伴奏音轨映射`, async () => {
+    const e = setup({
+      resolve: async (song) => ktvOriginalSource(song),
+      resolveEffect: async (song, effect) =>
+        effect === 'vocal' || effect === 'accompaniment'
+          ? {
+              url: `https://audio.test/${song.id}-stems.mkv`,
+              audioTrackId: effect === 'vocal' ? 2 : 1,
+              effect,
+              quality: 'flac',
+              loudness: null,
+              sourceKind: 'catalog',
+            }
+          : null,
+    });
+    e.settings.stemMixingEnabled = true;
+    e.settings.effectiveTrackTransitionMode = mode;
+    e.state.stemMixStream = { trackId: 'a' };
+    for (const [index, target] of ['b', 'c', 'a'].entries()) {
+      e.state.currentTime = 80;
+      await e.manager.prepareGaplessNext();
+      await flush();
+      assert.equal(e.calls.prepared.length, index + 1);
+      assert.deepEqual(e.calls.prepared.at(-1).auxSources, [
+        { url: `https://audio.test/${target}-stems.mkv`, audioTrackId: 2 },
+        { url: `https://audio.test/${target}-stems.mkv`, audioTrackId: 1 },
+      ]);
+      assert.equal(e.manager.activateGaplessPreparedTransition(101 + index), true);
+      assert.equal(e.state.stemMixStream?.trackId, target);
+    }
+    assert.equal(e.calls.laneLoads.length, 0);
+    assert.equal(e.calls.loads.length, 0);
+  });
+}
+
+test('混音会话下下一首不支持混音或分轨缺失时不准备过渡', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-stems.mkv`,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  // 下一首是云盘曲：不走三路混音，与当前三路会话形态不一致，不做过渡准备
+  e.queue.songs[1].source = 'cloud';
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 0);
+});
+
+test('三路混音过渡提交失败时先原声起播再后台附加，不额外重载主轨', async () => {
+  const e = setup({
+    resolve: async (song) => ktvOriginalSource(song),
+    resolveEffect: async (song, effect) =>
+      effect === 'vocal' || effect === 'accompaniment'
+        ? {
+            url: `https://audio.test/${song.id}-stems.mkv`,
+            audioTrackId: effect === 'vocal' ? 2 : 1,
+            effect,
+            quality: 'flac',
+            loudness: null,
+            sourceKind: 'catalog',
+          }
+        : null,
+  });
+  e.settings.stemMixingEnabled = true;
+  e.state.stemMixStream = { trackId: 'a' };
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.prepared.length, 1);
+  e.engine.commitPreparedNextSource = async () => false;
+  await e.manager.next({ gaplessTransition: true });
+  await flush();
+  assert.equal(e.state.currentTrackId, 'b');
+  assert.equal(e.calls.laneLoads.length, 0);
+  assert.equal(e.calls.loads.length, 1);
+  assert.equal(e.calls.loads[0].url, 'https://audio.test/b.flac');
+  assert.equal(e.calls.laneAttachments.length, 1);
+  assert.deepEqual(e.calls.laneAttachments[0].sources, [
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 2 },
+    { url: 'https://audio.test/b-stems.mkv', audioTrackId: 1 },
+  ]);
+  assert.equal(e.state.nativeTrackSeq, 201);
+  assert.equal(e.state.stemMixStream?.trackId, 'b');
+});
+
+test('音质刷新或定位未完成时不启动卡死恢复', async () => {
+  for (const pending of [
+    { audioSourceRefreshRequestSeq: 2 },
+    { nativeSeekActive: true },
+    { seekTargetTime: 103 },
+  ]) {
+    const e = setup();
+    Object.assign(e.state, pending);
+    await e.manager.recoverFromStall(103);
+    assert.equal(e.calls.loads.length, 0);
+    assert.equal(e.calls.plays, 0);
+    assert.equal(e.state.stallRecoverAttempts, undefined);
+  }
+});
+
+test('卡死恢复从断点加载且定位完成前不播放或发起第二次 seek', async () => {
+  const e = setup();
+  let finish;
+  const pending = new Promise((resolve) => (finish = resolve));
+  const reload = e.engine.reloadSource;
+  const requests = [];
+  e.engine.reloadSource = async (source, options) => {
+    requests.push({ source, options });
+    await pending;
+    await reload(source);
+  };
+  const recovery = e.manager.recoverFromStall(60);
+  await flush();
+  assert.equal(requests.length, 1);
+  assert.deepEqual(requests[0].options, { startPosition: 60 });
+  assert.equal(e.calls.plays, 0);
+  assert.equal(e.state.stallRecovering, true);
+  finish();
+  await recovery;
+  assert.equal(e.calls.plays, 1);
+  assert.deepEqual(e.calls.seeks, []);
+  assert.equal(e.state.enginePlayback.status, 'playing');
+});
+
+test('卡死恢复定位失败后退出加载并进入明确错误状态', async () => {
+  const e = setup();
+  e.engine.reloadSource = async () => {
+    throw new Error('failed to seek decoder: network budget exhausted');
+  };
+  await e.manager.recoverFromStall(60);
+  assert.equal(e.calls.plays, 0);
+  assert.deepEqual(e.calls.seeks, []);
+  assert.equal(e.state.stallRecovering, false);
+  assert.equal(e.state.lastError, 'playback-failed');
+  assert.equal(e.state.enginePlayback.status, 'error');
+  assert.equal(e.state.playbackIntent.shouldPlay, false);
+});
+
+test('卡死恢复等待加载时用户暂停不能被完成后的播放覆盖', async () => {
+  const e = setup();
+  let finish;
+  e.engine.reloadSource = () => new Promise((resolve) => (finish = resolve));
+  const recovery = e.manager.recoverFromStall(60);
+  await flush();
+  e.state.playbackIntent.shouldPlay = false;
+  finish();
+  await recovery;
+  assert.equal(e.calls.plays, 0);
+  assert.equal(e.state.enginePlayback.status, 'paused');
+});
+
+test('旧卡死恢复完成不能播放或覆盖新曲目的状态', async () => {
+  const e = setup();
+  let finish;
+  e.engine.reloadSource = () => new Promise((resolve) => (finish = resolve));
+  const recovery = e.manager.recoverFromStall(60);
+  await flush();
+  e.state.playbackRequestSeq++;
+  e.state.currentTrackId = 'b';
+  e.state.enginePlayback.status = 'loading';
+  finish();
+  await recovery;
+  assert.equal(e.calls.plays, 0);
+  assert.deepEqual(e.calls.seeks, []);
+  assert.equal(e.state.enginePlayback.status, 'loading');
+  assert.equal(e.state.currentTrackId, 'b');
+});
+
+test('DLNA / 小米投放期间禁用本地无缝预准备并清理残留，切回本地后恢复', async () => {
+  for (const protocol of ['dlna', 'xiaomi']) {
+    const e = setup();
+    e.settings.effectiveTrackTransitionMode = 'gapless';
+    await e.manager.prepareGaplessNext();
+    await flush();
+    assert.equal(e.calls.begins, 1, protocol);
+    assert.equal(e.calls.prepared.length, 1, protocol);
+
+    e.setOutputProtocol(protocol);
+    // 模拟 timeupdate 驱动的预取 tick，并验证切入投放前已准备好的源不会残留
+    for (let tick = 0; tick < 20; tick++) {
+      e.state.currentTime = 80 + tick * 0.28;
+      await e.manager.prepareGaplessNext();
+      await flush();
+    }
+    assert.equal(e.calls.begins, 1, `${protocol} 不应再发起本地预准备`);
+    assert.equal(e.calls.prepared.length, 1, `${protocol} 不应再提交原生预准备`);
+    assert.equal(
+      e.calls.infos.filter((args) => args[1] === 'Gapless prepare requested').length,
+      1,
+      `${protocol} 不应刷 Gapless prepare requested`,
+    );
+    assert.equal(e.manager.activateGaplessPreparedTransition(101), false, protocol);
+
+    // 手动下一首走完整加载，不提交本地预准备源
+    await e.manager.next();
+    await flush();
+    assert.equal(e.state.currentTrackId, 'b', protocol);
+    assert.deepEqual(e.calls.commits, [], protocol);
+    assert.equal(e.calls.loads.at(-1).url, 'https://audio.test/b.flac', protocol);
+
+    // 切回本地输出后恢复无缝预准备
+    e.state.playbackIntent.phase = 'ready';
+    e.state.enginePlayback.status = 'playing';
+    e.state.awaitingTrackLoad = false;
+    e.state.duration = 100;
+    e.setOutputProtocol('local');
+    e.state.currentTime = e.state.duration - 15;
+    await e.manager.prepareGaplessNext();
+    await flush();
+    assert.equal(e.calls.begins, 2, `${protocol} 切回本地后应恢复预准备`);
+    assert.equal(e.calls.prepared.length, 2, protocol);
+  }
+});
+
+test('beginNextSourcePreparation 返回 null 时不逐 tick 重试刷屏，EOF 仍走普通切歌', async () => {
+  const e = setup({ begin: () => Promise.resolve(null) });
+  e.settings.effectiveTrackTransitionMode = 'gapless';
+  for (let tick = 0; tick < 30; tick++) {
+    e.state.currentTime = 80 + tick * 0.28;
+    await e.manager.prepareGaplessNext();
+    await flush();
+  }
+  assert.equal(e.calls.begins, 1, '原生拒绝登记后同一上下文只尝试一次');
+  assert.equal(e.calls.prepared.length, 0);
+  assert.equal(e.calls.infos.filter((args) => args[1] === 'Gapless prepare requested').length, 1);
+
+  await naturalEndHandler(e)();
+  await flush();
+  assert.equal(e.state.currentTrackId, 'b');
+  assert.equal(e.calls.loads.length, 1);
+});
+
+test('下一首解析空地址或抛异常时不逐 tick 重试刷屏', async () => {
+  const empty = setup({ resolve: async () => ({ url: '' }) });
+  for (let tick = 0; tick < 15; tick++) {
+    empty.state.currentTime = 80 + tick * 0.28;
+    await empty.manager.prepareGaplessNext();
+    await flush();
+  }
+  assert.equal(empty.calls.audioResolves.filter((item) => item.trackId === 'b').length, 1);
+  assert.equal(
+    empty.calls.warnings.filter((args) => args[1] === 'Gapless prepare skipped: empty resolved url')
+      .length,
+    1,
+  );
+
+  const failing = setup({
+    resolve: async (song) => {
+      if (song.id === 'b') throw new Error('network down');
+      return { url: `https://audio.test/${song.id}.flac` };
+    },
+  });
+  for (let tick = 0; tick < 15; tick++) {
+    failing.state.currentTime = 80 + tick * 0.28;
+    await failing.manager.prepareGaplessNext();
+    await flush();
+  }
+  assert.equal(failing.calls.audioResolves.filter((item) => item.trackId === 'b').length, 1);
+  assert.equal(
+    failing.calls.warnings.filter((args) => args[1] === 'Prepare gapless next source failed:')
+      .length,
+    1,
+  );
+});
+
+test('输出协议纳入无缝预准备失效键，协议切换后超时抑制键失效并允许重试', async () => {
+  const e = setup({ resolve: async () => ({ url: '' }) });
+  const localKey = e.manager.getGaplessInvalidationKey();
+  assert.match(localKey, /\|local$/);
+  e.setOutputProtocol('airplay');
+  const airplayKey = e.manager.getGaplessInvalidationKey();
+  assert.notEqual(airplayKey, localKey);
+  assert.match(airplayKey, /\|airplay$/);
+  e.setOutputProtocol('local');
+  assert.equal(e.manager.getGaplessInvalidationKey(), localKey);
+
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(e.calls.audioResolves.filter((item) => item.trackId === 'b').length, 1);
+
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(
+    e.calls.audioResolves.filter((item) => item.trackId === 'b').length,
+    1,
+    '同协议同一上下文不重复解析',
+  );
+
+  // 协议变化使 attemptKey 改变，旧的 timedOutGaplessPrepareKey 不再拦截。
+  e.setOutputProtocol('airplay');
+  await e.manager.prepareGaplessNext();
+  await flush();
+  assert.equal(
+    e.calls.audioResolves.filter((item) => item.trackId === 'b').length,
+    2,
+    '协议切换后应允许重新预准备',
+  );
+});
+
+test('player store 在输出协议切换时主动清理本地无缝预准备', () => {
+  const source = readFileSync(
+    new URL('../src/renderer/stores/player.ts', import.meta.url),
+    'utf8',
+  ).replace(/\r\n/g, '\n');
+  const start = source.indexOf('      const unsubscribeGaplessQueueDecision =');
+  const end = source.indexOf('      const unsubscribePendingSourceRefresh =', start);
+  assert.ok(start >= 0 && end > start);
+  const sliceCode = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  let cleared = 0;
+  const playbackManager = {
+    getGaplessInvalidationKey: () => 'stable-key',
+    clearGaplessPreparedSource: () => {
+      cleared++;
+    },
+  };
+  const outputStore = reactive({ snapshot: { protocol: 'local' } });
+  const stop = new Function(
+    'watch',
+    'playbackManager',
+    'outputStore',
+    `${sliceCode}; return () => { unsubscribeGaplessQueueDecision(); unsubscribeGaplessOutputProtocol(); };`,
+  )(watch, playbackManager, outputStore);
+  try {
+    assert.equal(cleared, 0);
+    outputStore.snapshot = { protocol: 'local' };
+    assert.equal(cleared, 0, '协议值未变化不重复清理');
+    outputStore.snapshot = { protocol: 'xiaomi' };
+    assert.equal(cleared, 1);
+    outputStore.snapshot = { protocol: 'dlna' };
+    assert.equal(cleared, 2);
+    outputStore.snapshot = null;
+    assert.equal(cleared, 3);
+    outputStore.snapshot = { protocol: 'local' };
+    assert.equal(cleared, 3, '回到 local 视为默认协议');
+  } finally {
+    stop();
+  }
 });

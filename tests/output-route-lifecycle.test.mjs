@@ -105,8 +105,9 @@ function harness(extra = {}) {
     localNetworkIdentity: () => ({ addresses: [], macs: [] }),
     emitOutput: (event) => events.push(event),
     emitPlayer: (event, ...args) => events.push({ type: event, args }),
-    schedule: () => {
+    schedule: (callback) => {
       const timer = {
+        callback,
         canceled: false,
         cancel() {
           this.canceled = true;
@@ -596,6 +597,46 @@ test('GENA host retires temporary authorization after a failed subscription', as
   await box.host.shutdown();
 });
 
+test('GENA loopback fallback disables event subscription and falls back to polling', async () => {
+  const logs = [];
+  let startCalls = 0;
+  let subscribeCalls = 0;
+  const box = genaHarness({
+    gena: {
+      start: async () => {
+        startCalls += 1;
+        const error = new Error('GENA 无可用局域网监听地址，拒绝回退到回环地址');
+        error.code = 'GENA_LOOPBACK_FALLBACK';
+        throw error;
+      },
+    },
+    subscribe: async () => {
+      subscribeCalls += 1;
+      return { sid: 'uuid:unexpected', timeoutSec: 300 };
+    },
+    log: (level, message) => logs.push([level, message]),
+  });
+  assert.equal((await box.host.connect('dlna')).ok, true);
+  assert.equal(startCalls, 1);
+  assert.equal(subscribeCalls, 0, 'GENA 回环兜底不可用时不得继续订阅事件');
+  assert.equal(box.tokens.length, 0);
+  assert.equal(box.armed.size, 0);
+  assert.equal(box.tracked.size, 0);
+  assert.equal(box.timers.length, 1, 'GENA 不可用后应挂起轮询定时器');
+  assert.ok(
+    logs.some(([level, message]) => level === 'warn' && message.includes('GENA 不可用，改为轮询')),
+  );
+  box.timers[0].callback();
+  await tick();
+  assert.ok(
+    box.calls.some(
+      (call) => Array.isArray(call) && call[0] === 'action' && call[1] === 'GetTransportInfo',
+    ),
+    '轮询定时器触发后应通过 GetTransportInfo 查询设备状态',
+  );
+  await box.host.shutdown();
+});
+
 test('GENA host retires a token even if callback URL construction fails', async () => {
   const box = genaHarness({
     gena: {
@@ -744,6 +785,12 @@ function runtimeHarness(options = {}) {
     '../mediaTransport/upnpClient': {},
     '../dohResolver': { getDohLookup: () => undefined },
     './airplayBonjourDiagnostics': {},
+    './xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener() {},
+      }),
+    },
     './outputHost': {
       getOutputHost: () => host,
       initOutputHost: () => {
@@ -1043,6 +1090,12 @@ test('the refresh IPC handler runs one round and never starts the full cycle', a
       rescanDlnaDevices: async () => calls.push('rescan'),
       syncOutputScan: () => calls.push('sync'),
     },
+    '../outputs/xiaomiRuntime': {
+      getXiaomiRuntime: () => ({
+        authStatus: () => null,
+        setAuthChangeListener() {},
+      }),
+    },
   };
   const code = transformSync(readFileSync(join(root, 'src/main/ipc/output.ts'), 'utf8'), {
     loader: 'ts',
@@ -1269,4 +1322,272 @@ test('re-enabling casting during an old AirPlay scan starts one new scan after i
   assert.ok(box.host.targets().some((target) => target.targetId === fresh.id));
   assert.ok(!box.host.targets().some((target) => target.targetId === 'stale'));
   assert.equal(box.host.searching, false);
+});
+
+test('慢三路装载不阻塞即时取消与新装载，期间仍禁止远程接管', async () => {
+  const gate = deferred();
+  const box = harness();
+  let canceled = 0;
+  let started = 0;
+  const opening = box.host.runLocalPlayback(async () => {
+    started += 1;
+    return gate.promise;
+  });
+  await tick();
+  assert.equal(started, 1);
+  assert.equal(
+    box.host.beginLocalSourceChange(() => ++canceled),
+    1,
+  );
+  const newest = box.host.runLocalPlayback(async () => 'new');
+  const result = await newest;
+  assert.equal(result, 'new', '不应等待旧装载完成');
+  assert.match((await box.host.connect('speaker')).error, /多路播放/);
+  gate.resolve('old');
+  assert.equal(await opening, 'old');
+  assert.equal((await box.host.connect('speaker')).ok, true);
+  assert.throws(() => box.host.beginLocalSourceChange(() => ++canceled), /本地输出/);
+  assert.equal(canceled, 1, '非本地路由不应取消本机播放');
+  await box.host.shutdown();
+  await assert.rejects(
+    box.host.runLocalPlayback(async () => 'late'),
+    /本地输出/,
+  );
+});
+
+test('三路 IPC 取消绕过慢装载队列且旧完成不能覆盖新歌', async () => {
+  const box = harness();
+  const gate = deferred();
+  const source = readFileSync(join(root, 'src/main/ipc/player.ts'), 'utf8');
+  const start = source.lastIndexOf(
+    '  ipcRegistry.registerHandler(',
+    source.indexOf("'player:load-lanes'"),
+  );
+  const end = source.indexOf("    'player:load',", start);
+  const cut = source.lastIndexOf('  ipcRegistry.registerHandler(', end);
+  const code = transformSync(source.slice(start, cut), { loader: 'ts' }).code;
+  const handlers = new Map();
+  let request = 0;
+  let active = '';
+  let opens = 0;
+  const ref = {
+    current: {
+      beginSourceChange: () => ++request,
+      loadLanes: async (urls, id) => {
+        opens += 1;
+        if (urls[0] === 'old') await gate.promise;
+        if (id !== request) return null;
+        active = urls[0];
+        return { seq: id, duration: 90 };
+      },
+    },
+  };
+  new Function('ipcRegistry', 'ref', 'getOutputHost', code)(
+    { registerHandler: (name, handler) => handlers.set(name, handler) },
+    ref,
+    () => box.host,
+  );
+  const begin = handlers.get('player:begin-source-change');
+  const load = handlers.get('player:load-lanes');
+  const oldId = await begin(null, true);
+  const old = load(null, ['old', 'vocals'], oldId);
+  await tick();
+  assert.equal(opens, 1);
+  const newId = await begin(null, true);
+  assert.equal(newId, oldId + 1, 'IPC 取消必须在旧装载结束前送达');
+  const fresh = await load(null, ['new', 'backing'], newId);
+  assert.equal(fresh.seq, newId);
+  assert.equal(opens, 2);
+  gate.resolve();
+  assert.equal(await old, null);
+  assert.equal(active, 'new');
+  await box.host.shutdown();
+});
+
+test('多路装载失败会释放在途路由门禁且不阻塞下一次装载', async () => {
+  const box = harness();
+  await assert.rejects(
+    box.host.runLocalPlayback(async () => {
+      throw new Error('open failed');
+    }),
+    /open failed/,
+  );
+  assert.equal(await box.host.runLocalPlayback(async () => 'next'), 'next');
+  assert.equal((await box.host.connect('speaker')).ok, true);
+  await box.host.shutdown();
+});
+
+test('multi-source playback and remote handoff are mutually exclusive in either request order', async () => {
+  let active = false;
+  const { host } = harness({ local: { multiSource: () => active } });
+  try {
+    const opening = host.runLocalPlayback(async () => {
+      await tick();
+      active = true;
+    });
+    const connect = host.connect('speaker');
+    await opening;
+    assert.match((await connect).error, /多路播放/);
+    assert.match((await host.connect('dlna')).error, /多路播放/);
+    active = false;
+    assert.equal((await host.connect('speaker')).ok, true);
+    await assert.rejects(
+      host.runLocalPlayback(async () => {}),
+      /本地输出/,
+    );
+  } finally {
+    await host.shutdown();
+  }
+});
+
+function attachmentIpc(box, ref) {
+  const source = readFileSync(join(root, 'src/main/ipc/player.ts'), 'utf8');
+  const start = source.indexOf('  const laneAttachments =');
+  const end = source.indexOf("  ipcRegistry.registerHandler('player:replace-lane'", start);
+  const code = transformSync(source.slice(start, end), { loader: 'ts' }).code;
+  const handlers = new Map();
+  new Function('ipcRegistry', 'ref', 'getOutputHost', code)(
+    { registerHandler: (name, handler) => handlers.set(name, handler) },
+    ref,
+    () => box.host,
+  );
+  return handlers;
+}
+
+test('附加 IPC 保留在途远程门禁，取消即时只调用一次且不等待网络/长附加', async () => {
+  const gate = deferred();
+  const box = harness();
+  const calls = [];
+  const ref = {
+    current: {
+      attachLanes: (urls, requestId, options) => {
+        calls.push(['attach', urls, requestId, options]);
+        return gate.promise;
+      },
+      cancelLaneAttachment: (requestId) => {
+        calls.push(['cancel', requestId]);
+      },
+    },
+  };
+  const handlers = attachmentIpc(box, ref);
+  const opening = handlers.get('player:attach-lanes')(null, ['v', 'i'], 7, { balance: 0.5 });
+  await tick();
+  assert.deepEqual(calls, [['attach', ['v', 'i'], 7, { balance: 0.5 }]]);
+  await box.local.play();
+  assert.ok(box.calls.includes('play'), '慢附加不能阻止原声 resume');
+  assert.match((await box.host.connect('speaker')).error, /多路播放/);
+  assert.match((await box.host.connect('dlna')).error, /多路播放/);
+  assert.equal(handlers.get('player:cancel-lane-attachment')(null, 7), undefined);
+  assert.deepEqual(calls.at(-1), ['cancel', 7]);
+  assert.equal(calls.filter(([name]) => name === 'cancel').length, 1);
+  gate.resolve(false);
+  assert.equal(await opening, false);
+  assert.equal((await box.host.connect('speaker')).ok, true);
+  await assert.rejects(handlers.get('player:attach-lanes')(null, ['v2', 'i2'], 8), /本地输出/);
+  assert.throws(() => handlers.get('player:cancel-lane-attachment')(null, 7), /本地输出/);
+  assert.equal(calls.length, 2, '远程路由不能附加或取消本机音轨');
+  await box.host.shutdown();
+});
+
+test('IPC 附加失败释放在途门禁，已附加分轨仍禁止远程接管', async () => {
+  let active = false;
+  const box = harness({ local: { multiSource: () => active } });
+  const ref = {
+    current: {
+      attachLanes: async () => {
+        throw new Error('aux open failed');
+      },
+      cancelLaneAttachment() {},
+    },
+  };
+  const handlers = attachmentIpc(box, ref);
+  await assert.rejects(handlers.get('player:attach-lanes')(null, ['v', 'i'], 1), /aux open failed/);
+  ref.current.attachLanes = async () => {
+    active = true;
+    return true;
+  };
+  assert.equal(await handlers.get('player:attach-lanes')(null, ['v', 'i'], 1), true);
+  assert.match((await box.host.connect('speaker')).error, /多路播放/);
+  assert.match((await box.host.connect('dlna')).error, /多路播放/);
+  active = false;
+  assert.equal((await box.host.connect('dlna')).ok, true);
+  await assert.rejects(handlers.get('player:attach-lanes')(null, ['v', 'i'], 1), /本地输出/);
+  assert.throws(() => handlers.get('player:cancel-lane-attachment')(null, 1), /本地输出/);
+  await box.host.shutdown();
+});
+
+test('正在连接网络设备时取消不等待连接队列，旧附加缺失 controller 返回 false', async () => {
+  const network = deferred();
+  const box = harness({ airplay: { connect: () => network.promise } });
+  let cancels = 0;
+  const handlers = attachmentIpc(box, {
+    current: {
+      cancelLaneAttachment: () => {
+        cancels++;
+      },
+    },
+  });
+  const connecting = box.host.connect('speaker');
+  await tick();
+  handlers.get('player:cancel-lane-attachment')(null, 1);
+  assert.equal(cancels, 1, '取消不等待未完成的网络连接');
+  network.resolve({ ok: true, pcmPort: 1234 });
+  assert.equal((await connecting).ok, true);
+  await box.host.shutdown();
+  const local = harness();
+  const missing = attachmentIpc(local, { current: null });
+  assert.equal(await missing.get('player:attach-lanes')(null, ['v', 'i'], 1), false);
+  await local.host.shutdown();
+});
+
+test('本地路由启动排队时取消附加，迟到任务不再下发且旧取消不阻止新 job', async () => {
+  const route = deferred();
+  const box = harness({ local: { setAudioOutput: () => route.promise } });
+  const calls = [];
+  const handlers = attachmentIpc(box, {
+    current: {
+      attachLanes: async (urls, requestId) => {
+        calls.push([urls, requestId]);
+        return true;
+      },
+      cancelLaneAttachment() {},
+    },
+  });
+  const selecting = box.host.connect('local:default');
+  await tick();
+  const old = handlers.get('player:attach-lanes')(null, ['old-v', 'old-i'], 1);
+  handlers.get('player:cancel-lane-attachment')(null, 1);
+  const fresh = handlers.get('player:attach-lanes')(null, ['new-v', 'new-i'], 2);
+  handlers.get('player:cancel-lane-attachment')(null, 1);
+  route.resolve();
+  await selecting;
+  assert.equal(await old, false);
+  assert.equal(await fresh, true);
+  assert.deepEqual(calls, [[['new-v', 'new-i'], 2]]);
+  await box.host.shutdown();
+});
+
+test('旧歌曲 IPC 迟到且排队时不覆盖新附加令牌，request 校验仍交由 controller', async () => {
+  const route = deferred();
+  const box = harness({ local: { setAudioOutput: () => route.promise } });
+  const calls = [];
+  const handlers = attachmentIpc(box, {
+    current: {
+      attachLanes: async (_urls, requestId) => {
+        calls.push(requestId);
+        return requestId === 2;
+      },
+      cancelLaneAttachment() {},
+    },
+  });
+  const selecting = box.host.connect('local:default');
+  await tick();
+  const fresh = handlers.get('player:attach-lanes')(null, ['new-v', 'new-i'], 2);
+  const stale = handlers.get('player:attach-lanes')(null, ['old-v', 'old-i'], 1);
+  route.resolve();
+  await selecting;
+  assert.equal(await fresh, true);
+  assert.equal(await stale, false);
+  assert.deepEqual(calls, [2, 1]);
+  await box.host.shutdown();
 });

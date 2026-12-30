@@ -6,7 +6,9 @@ import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
 
-const { parse, compileScript } = createRequire(import.meta.url)('vue/compiler-sfc');
+const { parse, compileScript, compileTemplate } = createRequire(import.meta.url)(
+  'vue/compiler-sfc',
+);
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const { descriptor } = parse(read('../src/renderer/views/History.vue'));
 const code = transformSync(compileScript(descriptor, { id: 'history-metadata' }).content, {
@@ -29,12 +31,30 @@ new Function(
   'exports',
   transformSync(read('../src/shared/historyStats.ts'), { loader: 'ts', format: 'cjs' }).code,
 )(historyStatsModule, historyStatsModule.exports);
+// 合并历史纯函数：视图的 songs 计算依赖它
+const cloudHistoryModule = { exports: {} };
+new Function(
+  'require',
+  'module',
+  'exports',
+  transformSync(read('../src/renderer/utils/cloudHistory.ts'), { loader: 'ts', format: 'cjs' })
+    .code,
+)(
+  (name) => {
+    assert.equal(name, '../../shared/historyStats');
+    return historyStatsModule.exports;
+  },
+  cloudHistoryModule,
+  cloudHistoryModule.exports,
+);
 
 function fixture(t) {
   const callbacks = [],
     hooks = {};
   let hydrations = 0;
   let clears = 0;
+  const selectCalls = [];
+  const playCalls = [];
   const route = vue.reactive({ name: 'history' });
   const user = vue.reactive({
     isLoggedIn: true,
@@ -44,6 +64,7 @@ function fixture(t) {
   const history = vue.reactive({
     entries: [],
     playRecordVersion: 0,
+    loadState: 'ready',
     clear: () => {
       clears++;
       history.entries = [];
@@ -54,9 +75,71 @@ function fixture(t) {
     completeMetadata: async (isCurrent) => {
       callbacks.push(isCurrent);
     },
+    removeStoredEntries: async () => ({ ok: true }),
+  });
+  const onlineCalls = [];
+  const online = vue.reactive({
+    cloud: {
+      active: false,
+      loading: false,
+      loaded: true,
+      hasMore: false,
+      errorMessage: '',
+      summary: {},
+      records: [],
+    },
+    week: {
+      active: false,
+      loading: false,
+      loaded: false,
+      errorMessage: '',
+      summary: {},
+      items: [],
+    },
+    all: { active: false, loading: false, loaded: false, errorMessage: '', summary: {}, items: [] },
+    isAuthenticated: () => true,
+    setCloudActive(active) {
+      onlineCalls.push(['cloudActive', active]);
+      online.cloud.active = active;
+    },
+    refreshCloud() {
+      onlineCalls.push(['cloudRefresh']);
+    },
+    retryCloud() {
+      onlineCalls.push(['cloudRetry']);
+    },
+    loadMoreCloud() {},
+    removeAcknowledgedCloud() {},
+    setRankActive(kind, active) {
+      onlineCalls.push(['rankActive', kind, active]);
+      (kind === 0 ? online.week : online.all).active = active;
+    },
+    refreshRank(kind) {
+      onlineCalls.push(['rankRefresh', kind]);
+    },
+    retryRank(kind) {
+      onlineCalls.push(['rankRetry', kind]);
+    },
+    resetAll() {},
+  });
+  const recentCalls = [];
+  const recent = vue.reactive({
+    deleting: false,
+    errorMessage: '',
+    retryAvailable: false,
+    removedVersion: 0,
+    removeMany: async (ids) => {
+      recentCalls.push(['removeMany', [...ids]]);
+    },
+    retryDeletion: async () => {
+      recentCalls.push(['retryDeletion']);
+    },
   });
   const dependencies = {
     '../../shared/historyStats': historyStatsModule.exports,
+    '@/utils/cloudHistory': cloudHistoryModule.exports,
+    '@/stores/historyOnlineStore': { useHistoryOnlineStore: () => online },
+    '@/stores/historyRecentStore': { useHistoryRecentStore: () => recent },
     vue: {
       ...vue,
       ...Object.fromEntries(
@@ -100,7 +183,11 @@ function fixture(t) {
     '@/components/music/songContextMenuExtensions': {
       registerSongContextMenuExtension: () => () => {},
     },
-    '@/utils/playback': {},
+    '@/utils/playback': {
+      replaceQueueAndPlay: async (...args) => {
+        playCalls.push(args);
+      },
+    },
     '@/utils/songList': { sortSongs: (songs) => songs, filterSongsByQuery: (songs) => songs },
     '@/utils/share': {},
     '@/utils/historyStatsShare': {},
@@ -112,7 +199,12 @@ function fixture(t) {
     },
     '@/composables/useStickyTabsLayout': { useStickyTabsLayout: () => ({}) },
     '@/composables/useRouteTabs': {
-      useRouteTabs: () => ({ state: { tab: vue.ref('songs') }, select: async () => {} }),
+      useRouteTabs: () => ({
+        state: { tab: vue.ref('songs'), period: vue.ref('week') },
+        select: async (patch) => {
+          selectCalls.push(patch);
+        },
+      }),
     },
     '@/icons': {},
     '@/stores/toast': { useToastStore: () => ({ success() {} }) },
@@ -143,6 +235,12 @@ function fixture(t) {
     route,
     user,
     history,
+    online,
+    recent,
+    onlineCalls,
+    recentCalls,
+    selectCalls,
+    playCalls,
     view,
     invoke,
     stop,
@@ -162,45 +260,250 @@ const addHistory = (f) => {
   ];
 };
 
-test('clear history requires the open confirmation and clears immediately after confirming', (t) => {
+test('single removal confirms in dialog and goes through merged removal store', async (t) => {
   const f = fixture(t);
   addHistory(f);
-  f.view.confirmClear();
-  assert.equal(f.clears(), 0);
-  f.view.historySecondaryActions.value[0].onTap();
-  assert.equal(f.view.showClearDialog.value, true);
-  assert.equal(f.clears(), 0);
-  f.view.confirmClear();
-  assert.equal(f.clears(), 1);
-  assert.equal(f.history.entries.length, 0);
-  assert.equal(f.view.showClearDialog.value, false);
-  f.view.confirmClear();
-  assert.equal(f.clears(), 1);
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  assert.equal(f.view.showSingleRemoveDialog.value, true);
+  assert.match(f.view.singleRemoveDescription.value, /云端/);
+  await f.view.confirmSingleRemove();
+  assert.deepEqual(f.recentCalls, [['removeMany', ['catalog:1']]]);
 });
 
-test('cancelling or unmounting clear confirmation keeps history', async (t) => {
+test('single removal failure shows error in dialog and retries the pending batch', async (t) => {
   const f = fixture(t);
   addHistory(f);
-  f.view.openClearDialog();
-  await vue.nextTick();
-  f.view.showClearDialog.value = false;
-  await vue.nextTick();
-  assert.equal(f.clears(), 0);
-  assert.equal(f.history.entries.length, 1);
-  f.view.openClearDialog();
-  await vue.nextTick();
-  f.stop();
-  assert.equal(f.clears(), 0);
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  f.recent.errorMessage = '删除被拒绝';
+  f.recent.retryAvailable = true;
+  await f.view.confirmSingleRemove();
+  assert.equal(f.view.singleRemoveDescription.value, '删除被拒绝');
+  await f.view.confirmSingleRemove();
+  assert.deepEqual(f.recentCalls, [['removeMany', ['catalog:1']], ['retryDeletion']]);
 });
 
-test('empty history disables the header action and cannot open or confirm clearing', (t) => {
+test('single removal copy only mentions cloud when cloud sync will actually happen', async (t) => {
   const f = fixture(t);
-  assert.equal(f.view.historySecondaryActions.value[0].disabled, true);
-  f.view.openClearDialog();
-  assert.equal(f.view.showClearDialog.value, false);
-  f.view.showClearDialog.value = true;
-  f.view.confirmClear();
-  assert.equal(f.clears(), 0);
+  addHistory(f);
+  f.online.isAuthenticated = () => false;
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  assert.match(f.view.singleRemoveDescription.value, /本机/);
+  assert.doesNotMatch(f.view.singleRemoveDescription.value, /云端/);
+
+  f.online.isAuthenticated = () => true;
+  f.view.openSingleRemove({ id: 'local:track' });
+  assert.match(f.view.singleRemoveDescription.value, /本机/);
+  assert.doesNotMatch(f.view.singleRemoveDescription.value, /云端/);
+
+  f.view.openSingleRemove({ id: '1', mixSongId: 1 });
+  assert.match(f.view.singleRemoveDescription.value, /云端/);
+});
+
+test('stats play locates entry by historyKey instead of colliding resolveSongId', async (t) => {
+  const f = fixture(t);
+  // 私有源条目排在前面，与曲库条目 resolveSongId 相同但 historyKey 不同。
+  const privateSong = {
+    id: 'priv-1',
+    mixSongId: 123,
+    name: '私有源同号曲',
+    artist: '歌手A',
+    pluginSource: 'demo-plugin',
+  };
+  const catalogSong = { id: 'cat-1', mixSongId: 123, name: '曲库同号曲', artist: '歌手B' };
+  f.history.entries = [
+    {
+      song: privateSong,
+      historyKey: 'priv-key:200',
+      lastPlayedAt: 200,
+      playCount: 5,
+    },
+    {
+      song: catalogSong,
+      historyKey: 'catalog-key:100',
+      lastPlayedAt: 100,
+      playCount: 2,
+    },
+  ];
+
+  const stats = historyStatsModule.exports.buildHistoryStats(f.history.entries);
+  const catalogTile = stats.topSongs.find((item) => item.title === '曲库同号曲');
+  assert.ok(catalogTile, '统计 Top 歌曲包含曲库条目');
+
+  await f.view.playStatSong(catalogTile.key);
+  assert.equal(f.playCalls.length, 1);
+  assert.equal(f.playCalls[0][2].length, 1);
+  assert.equal(f.playCalls[0][2][0].name, '曲库同号曲');
+  assert.equal(f.playCalls[0][2][0].id, 'cat-1', '播放的是曲库条目而不是同号的私有源条目');
+
+  await f.view.playStatSong('missing-key');
+  assert.equal(f.playCalls.length, 1, '找不到对应 historyKey 时不触发播放');
+});
+
+test('stats overview and rankings emit historyKey (song.key) on play', () => {
+  const loadSfc = (componentName, imports) => {
+    const filePath = `../src/renderer/components/history/stats/${componentName}`;
+    const filename = `src/renderer/components/history/stats/${componentName}`;
+    const { descriptor } = parse(read(filePath), { filename });
+    const script = compileScript(descriptor, { id: 'stats-play-key' });
+    const compiledTemplate = compileTemplate({
+      source: descriptor.template.content,
+      filename,
+      id: 'stats-play-key',
+      compilerOptions: { bindingMetadata: script.bindings },
+    });
+    assert.deepEqual(compiledTemplate.errors, []);
+    const run = (source, requireFn) => {
+      const mod = { exports: {} };
+      new Function(
+        'require',
+        'module',
+        'exports',
+        transformSync(source, { loader: 'ts', format: 'cjs' }).code,
+      )(requireFn, mod, mod.exports);
+      return mod.exports;
+    };
+    const requireFn = (id) => {
+      if (id.endsWith('.css')) return {};
+      assert.ok(id in imports, `Unexpected import ${id} in ${componentName}`);
+      return imports[id];
+    };
+    return {
+      setupExports: run(script.content, requireFn).default.setup,
+      render: run(compiledTemplate.code, requireFn).render,
+    };
+  };
+
+  // Rankings：handlePlay 直接 emit song.key
+  const rankingsEmitted = [];
+  const rankingsSfc = loadSfc('HistoryStatsRankings.vue', {
+    vue,
+    '@iconify/vue': { Icon: {} },
+    '@/components/ui/Cover.vue': { default: {} },
+    '@/icons': { iconPlay: {} },
+    './HistoryStatsPanel.vue': { default: {} },
+    './useContainerWidth': { useContainerWidth: () => vue.ref(600) },
+  });
+  const rankingsCtx = rankingsSfc.setupExports(
+    { stats: { topSongs: [] }, interactive: true },
+    { expose() {}, emit: (event, value) => rankingsEmitted.push([event, value]) },
+  );
+  rankingsCtx.handlePlay({ key: 'catalog-key:100', id: '123', title: '曲库同号曲' });
+  assert.deepEqual(rankingsEmitted, [['play', 'catalog-key:100']]);
+
+  // Overview：hero「再听一次」按钮 emit favorite.key
+  const overviewEmitted = [];
+  const overviewSfc = loadSfc('HistoryStatsOverview.vue', {
+    vue,
+    '@iconify/vue': { Icon: {} },
+    '@/stores/theme': { useThemeStore: () => ({ isDark: false }) },
+    '@/components/ui/RollingNumber.vue': { default: {} },
+    '@/components/ui/Cover.vue': { default: {} },
+    '@/components/ui/Button.vue': { default: {} },
+    '@/icons': { iconPlay: {}, iconRepeat: {} },
+    './useContainerWidth': { useContainerWidth: () => vue.ref(1200) },
+  });
+  const overviewProps = {
+    stats: {
+      totalSongs: 1,
+      totalPlaysLabel: '2',
+      dateRangeLabel: '',
+      topAlbum: { name: '专辑', cover: '', songs: 1, plays: 1 },
+      statCards: [],
+      topSongs: [
+        { key: 'catalog-key:100', id: '123', title: '曲库同号曲', artist: '歌手B', plays: 2 },
+      ],
+    },
+    interactive: true,
+  };
+  const overviewCtx = overviewSfc.setupExports(overviewProps, {
+    expose() {},
+    emit: (event, value) => overviewEmitted.push([event, value]),
+  });
+  const overviewBindings = vue.proxyRefs({ ...overviewProps, ...overviewCtx });
+  const tree = overviewSfc.render(overviewBindings, [], overviewBindings, overviewBindings, {}, {});
+  const findHeroButton = (node) => {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        const found = findHeroButton(item);
+        if (found) return found;
+      }
+      return null;
+    }
+    if (!node || typeof node !== 'object') return null;
+    if (node.props?.class === 'hero-play') return node;
+    const children = node.children;
+    return (
+      findHeroButton(children) ??
+      (typeof children?.default === 'function' ? findHeroButton(children.default()) : null)
+    );
+  };
+  const heroButton = findHeroButton(tree);
+  assert.ok(heroButton, '渲染出 hero 再听一次按钮');
+  heroButton.props.onClick();
+  assert.deepEqual(overviewEmitted, [['play', 'catalog-key:100']]);
+});
+
+test('rank period filter updates route query and toggles week/all sources', async (t) => {
+  const f = fixture(t);
+  f.view.activeTab.value = 'rank';
+  await vue.nextTick();
+  assert.ok(
+    f.onlineCalls.some((call) => call[0] === 'rankActive' && call[1] === 0 && call[2] === true),
+  );
+  f.view.handlePeriodChange('all');
+  assert.deepEqual(f.selectCalls, [{ period: 'all' }]);
+  f.view.rankPeriod.value = 'all';
+  await vue.nextTick();
+  assert.ok(
+    f.onlineCalls.some((call) => call[0] === 'rankActive' && call[1] === 1 && call[2] === true),
+  );
+  assert.equal(f.view.activePlayableCount.value, 0);
+});
+
+test('history page merges local and cloud records sorted by latest play time and maps rank songs', async (t) => {
+  const f = fixture(t);
+  addHistory(f);
+  f.online.cloud.records = [
+    {
+      id: '2',
+      song: {
+        id: '2',
+        mixSongId: 2,
+        title: '云端歌曲',
+        artist: '歌手',
+        duration: 200,
+        coverUrl: '',
+      },
+      playedAt: 100,
+      sequence: 1,
+    },
+  ];
+  await vue.nextTick();
+  assert.deepEqual(
+    f.view.songs.value.map((song) => song.id),
+    ['2', '1'],
+  );
+  assert.equal(f.view.songs.value[0].historyKey, 'cloud:2');
+
+  f.view.activeTab.value = 'rank';
+  f.online.week.items = [
+    {
+      id: '50001',
+      song: {
+        id: '50001',
+        mixSongId: 50001,
+        title: '排行歌曲',
+        artist: '歌手',
+        duration: 200,
+        coverUrl: '',
+      },
+      listenCount: 18,
+    },
+  ];
+  f.online.week.summary = { listen_total: 1077 };
+  await vue.nextTick();
+  assert.equal(f.view.rankSongsAll.value[0].listenCount, 18);
+  assert.match(f.view.headerDescription.value, /云端累计听歌 1077 次/);
 });
 
 test('history page requests completion when local rows load without recording another play', async (t) => {

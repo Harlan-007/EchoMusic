@@ -23,8 +23,6 @@ use crate::transition_filter::DeckFilterOperation;
 const RENDER_BLOCK_FRAMES: usize = 2_048;
 /// Frames of B decoded ahead of the mixer's demand.
 const B_READAHEAD_FRAMES: usize = 8_192;
-/// Upper bound on render iterations per `step` so command handling stays responsive.
-const MAX_MIX_ITERATIONS_PER_STEP: usize = 1;
 
 /// The next track, prepared for a transition: decoder positioned at `plan.b_start_secs`
 /// with `predecoded` covering the first frames from there.
@@ -44,6 +42,8 @@ pub struct ArmedTransition {
     pub request_id: u64,
     /// Track sequence of the outgoing track this transition was planned against.
     pub outgoing_seq: u64,
+    /// 三路混音会话下，过渡期间下一首的人声/伴奏分轨通道（在混音开始时挂接到 lanes）。
+    pub lane_aux: Option<Vec<crate::shared::lanes::Auxiliary>>,
 }
 
 impl ArmedTransition {
@@ -340,68 +340,70 @@ impl TransitionRunner {
                 Err(err) => return RunnerStep::Failed(err),
             }
         }
-        for _ in 0..MAX_MIX_ITERATIONS_PER_STEP {
-            if shared.should_stop_decoding()
-                || !shared.is_decode_generation_current(self.generation)
-            {
-                return RunnerStep::Continue;
-            }
-            // Feed A up to the end of its window. Decode errors on the outgoing track are
-            // treated like the main loop treats them: interrupt / stop / stale generation
-            // simply yield, a broken tail ends the deck early instead of failing the mix.
-            if !self.a.ended && self.mixer.a_queued_frames() < B_READAHEAD_FRAMES {
-                if let Err(err) = self.feed_a(shared, a_decoder, RENDER_BLOCK_FRAMES * 2) {
-                    if a_decoder
-                        .interrupt_handle()
-                        .load(std::sync::atomic::Ordering::Acquire)
-                        || shared.should_stop_decoding()
-                        || !shared.is_decode_generation_current(self.generation)
-                    {
-                        return RunnerStep::Continue;
-                    }
-                    crate::decoder::emit_decode_warning(format!(
-                        "outgoing track decode error during transition; ending deck A early: {err}"
-                    ));
-                    self.end_a();
-                }
-            }
-            // Feed B until the mixer has a comfortable read-ahead.
-            if !self.b.ended && self.mixer.b_queued_frames() < B_READAHEAD_FRAMES {
-                if let Err(err) = self.feed_b(shared, B_READAHEAD_FRAMES) {
-                    let interrupted = self.b.decoder.as_ref().is_some_and(|decoder| {
-                        decoder
-                            .interrupt_handle()
-                            .load(std::sync::atomic::Ordering::Acquire)
-                    });
-                    if interrupted
-                        || shared.should_stop_decoding()
-                        || !shared.is_decode_generation_current(self.generation)
-                    {
-                        return RunnerStep::Continue;
-                    }
-                    return RunnerStep::Failed(err);
-                }
-            }
-            let output = self.mixer.render(RENDER_BLOCK_FRAMES);
-            let produced = !output.samples.is_empty();
-            if produced {
-                let frames = output.samples.len() / self.mix_format.channels.max(1);
-                self.b.position_secs += output.b_frames_consumed as f64 * f64::from(self.speed)
-                    / f64::from(self.mix_format.sample_rate.max(1));
-                self.b.produced_frames +=
-                    (output.b_frames_consumed as f64 * f64::from(self.speed)).round() as u64;
-                self.mixed_frames += frames as u64;
-                if !self.push_mixed(shared, output.samples) {
-                    return RunnerStep::Continue;
-                }
-            }
-            if self.mixer.is_finished() || (!produced && self.a.ended && self.b.ended) {
-                return self.finish(shared);
-            }
-            // One block per step keeps command latency at one block; starvation returns
-            // as well so the caller can service commands / wait for input.
+        if shared.should_stop_decoding() || !shared.is_decode_generation_current(self.generation) {
             return RunnerStep::Continue;
         }
+        // Feed A up to the end of its window. Decode errors on the outgoing track are
+        // treated like the main loop treats them: interrupt / stop / stale generation
+        // simply yield, a broken tail ends the deck early instead of failing the mix.
+        if !self.a.ended && self.mixer.a_queued_frames() < B_READAHEAD_FRAMES {
+            if let Err(err) = self.feed_a(shared, a_decoder, RENDER_BLOCK_FRAMES * 2) {
+                if a_decoder
+                    .interrupt_handle()
+                    .load(std::sync::atomic::Ordering::Acquire)
+                    || shared.should_stop_decoding()
+                    || !shared.is_decode_generation_current(self.generation)
+                {
+                    return RunnerStep::Continue;
+                }
+                crate::decoder::emit_decode_warning(format!(
+                    "outgoing track decode error during transition; ending deck A early: {err}"
+                ));
+                self.end_a();
+            }
+        }
+        // Feed B until the mixer has a comfortable read-ahead.
+        if !self.b.ended && self.mixer.b_queued_frames() < B_READAHEAD_FRAMES {
+            if let Err(err) = self.feed_b(shared, B_READAHEAD_FRAMES) {
+                let interrupted = self.b.decoder.as_ref().is_some_and(|decoder| {
+                    decoder
+                        .interrupt_handle()
+                        .load(std::sync::atomic::Ordering::Acquire)
+                });
+                if interrupted
+                    || shared.should_stop_decoding()
+                    || !shared.is_decode_generation_current(self.generation)
+                {
+                    return RunnerStep::Continue;
+                }
+                return RunnerStep::Failed(err);
+            }
+        }
+        let output = self.mixer.render(RENDER_BLOCK_FRAMES);
+        let produced = !output.samples.is_empty();
+        if produced {
+            let frames = output.samples.len() / self.mix_format.channels.max(1);
+            self.b.position_secs += output.b_frames_consumed as f64 * f64::from(self.speed)
+                / f64::from(self.mix_format.sample_rate.max(1));
+            self.b.produced_frames +=
+                (output.b_frames_consumed as f64 * f64::from(self.speed)).round() as u64;
+            self.mixed_frames += frames as u64;
+            // 三路混音：按输出积压把本块包络排入输出时间线（在推送本块之前计算位置）。
+            if shared.lane_transition_active() {
+                shared.schedule_lane_envelope_point(
+                    self.mixer.a_envelope(),
+                    self.mixer.b_envelope(),
+                );
+            }
+            if !self.push_mixed(shared, output.samples) {
+                return RunnerStep::Continue;
+            }
+        }
+        if self.mixer.is_finished() || (!produced && self.a.ended && self.b.ended) {
+            return self.finish(shared);
+        }
+        // One block per step keeps command latency at one block; starvation returns
+        // as well so the caller can service commands / wait for input.
         RunnerStep::Continue
     }
 
@@ -620,6 +622,11 @@ impl TransitionRunner {
             // Switch only where unscaled B resumes, not at the nominal overlap end.
             self.post_gain_marked = true;
             shared.mark_gain_marker(self.rearm.post_overlap_normalization_gain_db);
+            // 三路混音：混合段结束时 B 组包络收到满音量，并在同一位置登记分轨组转正。
+            if shared.lane_transition_active() {
+                shared.schedule_lane_envelope_point(0.0, 1.0);
+                shared.mark_lane_transition_promote();
+            }
             crate::decoder::emit_decode_info(
                 shared,
                 &format!(
@@ -712,6 +719,7 @@ impl TransitionRunner {
             post_overlap_normalization_gain_db: self.rearm.post_overlap_normalization_gain_db,
             request_id: self.rearm.request_id,
             outgoing_seq: self.rearm.outgoing_seq,
+            lane_aux: None,
         })))
     }
 }
@@ -824,6 +832,7 @@ mod tests {
             post_overlap_normalization_gain_db: 0.0,
             request_id: 1,
             outgoing_seq: 1,
+            lane_aux: None,
         }
     }
 

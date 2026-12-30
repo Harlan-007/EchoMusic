@@ -4,6 +4,9 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { gzipSync } from 'node:zlib';
 import { transformSync } from 'esbuild';
+import * as pinia from 'pinia';
+import * as vue from 'vue';
+import * as persistence from '../src/shared/storePersistence.ts';
 
 const nodeRequire = createRequire(import.meta.url);
 const compile = (path) =>
@@ -21,6 +24,7 @@ const compiled = {
   persistence: compile('../src/shared/storePersistence.ts'),
   logging: compile('../src/shared/logging.ts'),
   renderer: compile('../src/renderer/stores/setting.ts'),
+  sqlitePersist: compile('../src/renderer/stores/sqlitePersist.ts'),
 };
 
 function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
@@ -48,8 +52,27 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
       settings: imported,
     }),
   );
+  const dailyLaunchDefaults = { enabled: false, time: '08:00' };
+  const dailyQuitDefaults = { enabled: false, time: '22:00' };
   const mocks = {
     '../windowSizing': { MAIN_WINDOW_DEFAULT_SIZE: { width: 1150, height: 750 } },
+    // 每日定时启动/退出与关闭偏好无关：提供纯归一化桩，调度副作用记录为 no-op。
+    '../../shared/dailyLaunch': {
+      DEFAULT_DAILY_LAUNCH_SETTINGS: dailyLaunchDefaults,
+      normalizeDailyLaunchSettings: (value) => ({
+        enabled: value?.enabled === true,
+        time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value?.time ?? '')) ? value.time : '08:00',
+      }),
+    },
+    '../../shared/dailyQuit': {
+      DEFAULT_DAILY_QUIT_SETTINGS: dailyQuitDefaults,
+      normalizeDailyQuitSettings: (value) => ({
+        enabled: value?.enabled === true,
+        time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value?.time ?? '')) ? value.time : '22:00',
+      }),
+    },
+    './dailyLaunch': { syncStoredLaunchSettings: async () => ({ ok: true }) },
+    './dailyQuit': { scheduleDailyQuit: () => {} },
     // 设置存储依赖的调试端口工具，本测试只验证关闭偏好，给最小默认值桩
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -108,6 +131,8 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
     );
     return module.exports;
   };
+  mocks['../shared/dailyLaunch'] = mocks['../../shared/dailyLaunch'];
+  mocks['../shared/dailyQuit'] = mocks['../../shared/dailyQuit'];
   mocks['../../shared/app'] = mocks['../shared/app'] = evaluate(compiled.app);
   mocks['../../shared/logging'] = mocks['../shared/logging'] = evaluate(compiled.logging);
   mocks['./objectSafety'] = mocks['../shared/objectSafety'] = evaluate(compiled.objectSafety);
@@ -116,8 +141,147 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
   mocks['../shared/settingsBackup'] = evaluate(compiled.portable);
   const storage = evaluate(compiled.storage);
   mocks['./storage/settings'] = storage;
-  return { storage, backup: evaluate(compiled.backup), data, writes };
+  return {
+    storage,
+    backup: evaluate(compiled.backup),
+    portable: mocks['../shared/settingsBackup'],
+    data,
+    writes,
+  };
 }
+
+function settingModule(platform) {
+  const module = { exports: {} };
+  const dependencies = {
+    pinia: { defineStore: (_id, options) => options },
+    '../plugins/titlebar': { emptyTitlebarLayout: () => ({}) },
+    '../layouts/playerBarActions': { emptyPlayerBarLayout: () => ({}) },
+    '../layouts/sidebarLayout': { emptySidebarLayout: () => ({}) },
+    '../../shared/miniPlayer': { DEFAULT_MINI_LYRIC_STYLE: {} },
+    '../../shared/network': { DEFAULT_NETWORK_SETTINGS: {} },
+  };
+  const win = platform ? { electron: { platform } } : undefined;
+  // 只替换无关依赖，使用真实设置默认值和持久化配置。
+  new Function('require', 'module', 'exports', 'window', compiled.renderer)(
+    (id) => dependencies[id] ?? {},
+    module,
+    module.exports,
+    win,
+  );
+  return module.exports;
+}
+
+function settingOptions(platform) {
+  return settingModule(platform).useSettingStore;
+}
+
+test('域名亲和性在 Windows/Linux 默认开启、macOS 默认关闭，MV 音频回退仍默认关闭', () => {
+  const mod = settingModule();
+  assert.equal(mod.resolveDefaultDomainAffinityEnabled('win32'), true);
+  assert.equal(mod.resolveDefaultDomainAffinityEnabled('linux'), true);
+  assert.equal(mod.resolveDefaultDomainAffinityEnabled('darwin'), false);
+  const defaults = settingOptions('win32').state();
+  assert.equal(defaults.domainAffinityEnabled, true);
+  assert.equal(defaults.mvAudioFallbackEnabled, false);
+  const macDefaults = settingOptions('darwin').state();
+  assert.equal(macDefaults.domainAffinityEnabled, false, 'macOS 默认关闭域名亲和性');
+});
+
+test('域名亲和性兼容旧设置并持久化开关的两种状态', async (t) => {
+  let saved = { autoNext: true };
+  const timers = new Map();
+  const instances = [];
+  const scopes = [];
+  const window = {
+    setTimeout: (fn) => {
+      timers.set(1, fn);
+      return 1;
+    },
+    clearTimeout: (id) => timers.delete(id),
+    electron: {
+      storage: {
+        getKv: async (key) => {
+          assert.equal(key, 'pinia:setting');
+          return saved;
+        },
+        setKv: async (key, value) => {
+          assert.equal(key, 'pinia:setting');
+          saved = value;
+        },
+      },
+    },
+  };
+  const dependencies = {
+    vue: {
+      ...vue,
+      effectScope: (detached) => {
+        const scope = vue.effectScope(detached);
+        scopes.push(scope);
+        return scope;
+      },
+    },
+    '../../shared/storePersistence': persistence,
+    '@/utils/logger': { warn() {} },
+    '@/utils/windowSurface': { isWallpaperSurface: () => false },
+  };
+  const module = { exports: {} };
+  new Function('require', 'module', 'exports', 'window', compiled.sqlitePersist)(
+    (id) => dependencies[id] ?? {},
+    module,
+    module.exports,
+    window,
+  );
+  const plugin = module.exports;
+  const useStore = pinia.defineStore('setting', settingOptions());
+  t.after(() => {
+    scopes.forEach((scope) => scope.stop());
+    instances.forEach((instance) => pinia.disposePinia(instance));
+  });
+  const restart = async () => {
+    const instance = pinia.createPinia().use(plugin.sqlitePersistPlugin);
+    instances.push(instance);
+    vue.createApp({}).use(instance);
+    const store = useStore(instance);
+    await plugin.waitForSqlitePersistHydration();
+    return store;
+  };
+  let store = await restart();
+  assert.equal(store.domainAffinityEnabled, true, '旧设置缺少新字段时保留默认开启');
+  assert.equal(store.autoNext, true, '保留旧设置');
+  for (const enabled of [false, true]) {
+    store.domainAffinityEnabled = enabled;
+    await vue.nextTick();
+    const pending = [...timers.values()];
+    timers.clear();
+    pending.forEach((fn) => fn());
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.equal(saved.domainAffinityEnabled, enabled);
+    store = await restart();
+    assert.equal(store.domainAffinityEnabled, enabled, '重建设置存储后恢复用户选择');
+  }
+  store.domainAffinityEnabled = false;
+  store.$reset();
+  assert.equal(store.domainAffinityEnabled, true, '重置设置后恢复默认开启');
+});
+
+test('设置备份导出和导入保留域名亲和性开关', async () => {
+  for (const enabled of [false, true]) {
+    const e = setup({ imported: { domainAffinityEnabled: enabled } });
+    assert.deepEqual(e.portable.sanitizePortableAppSettings({ domainAffinityEnabled: enabled }), {
+      domainAffinityEnabled: enabled,
+    });
+    const inspection = await e.backup.inspectSettingsBackup();
+    assert.equal(inspection.ok, true, inspection.error);
+    const result = await e.backup.importSettingsBackup({
+      token: inspection.token,
+      settings: true,
+      plugins: false,
+    });
+    assert.equal(result.ok, true, result.error);
+    assert.equal(e.data.get('pinia:setting').domainAffinityEnabled, enabled);
+  }
+});
 
 const pickPreferences = ({ closeBehavior, hideDockInBackground, hideMenuBarInBackground }) => ({
   closeBehavior,

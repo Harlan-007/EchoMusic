@@ -4,7 +4,7 @@ import type { LyricsPageContext } from '../views/lyric/composables/useLyricsPage
 import type { LyricSkinHandle } from '../views/lyric/composables/useLyricSkin';
 
 export const HOST_SKIN_PREFIX = 'host:';
-export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll';
+export type HostSkinId = 'cover' | 'portrait' | 'lyric' | 'amll' | 'fullCover' | 'ktv';
 
 /** 内置皮肤的功能分类，用于换肤面板分组展示。 */
 export type LyricSkinCategory = 'player' | 'effect';
@@ -12,6 +12,8 @@ export type LyricSkinCategory = 'player' | 'effect';
 /**
  * 皮肤设置描述。defaults 为默认配置，validate 负责校验 patch 后的整体配置，
  * component 是宿主设置抽屉渲染的设置组件。
+ * 契约约定：defaults 应声明该皮肤的全部配置字段（含插件私有字段）。宿主读写默认只保留
+ * defaults 声明的键，未声明的额外已存键不会透传到 useSkin() 的 settings，patch 时也会被剔除。
  */
 export interface LyricsSkinSettings<T extends Record<string, unknown> = Record<string, unknown>> {
   defaults: T;
@@ -43,7 +45,7 @@ export interface LyricsPageContribution extends Omit<LyricsPageRegistration, 'ti
   reportError: (error: unknown) => void;
 }
 
-/** 内置皮肤（封面 / 写真 / 歌词 / Apple Music），与自定义皮肤共用同一套选择与设置机制。 */
+/** 内置皮肤（封面 / 写真 / 歌词 / Apple Music / 全屏封面），与自定义皮肤共用同一套选择与设置机制。 */
 export interface BuiltinLyricSkin {
   pluginId: 'host';
   id: HostSkinId;
@@ -90,7 +92,13 @@ export function resolveLyricSkinKey(provider: string, viewMode: string | HostSki
   if (provider?.startsWith(HOST_SKIN_PREFIX)) return provider;
   if (provider === 'host') {
     const mode =
-      viewMode === 'portrait' || viewMode === 'lyric' || viewMode === 'amll' ? viewMode : 'cover';
+      viewMode === 'portrait' ||
+      viewMode === 'lyric' ||
+      viewMode === 'amll' ||
+      viewMode === 'fullCover' ||
+      viewMode === 'ktv'
+        ? viewMode
+        : 'cover';
     return `${HOST_SKIN_PREFIX}${mode}`;
   }
   return provider;
