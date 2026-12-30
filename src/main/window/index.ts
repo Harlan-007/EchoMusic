@@ -13,8 +13,14 @@ import {
 import { BrowserWindow, shell, app, nativeTheme, powerSaveBlocker, screen } from 'electron';
 import { join } from 'path';
 import { normalizeClosePreferences, normalizeThemeMode, type ThemeMode } from '../../shared/app';
-import { AUTO_START_ARG } from '../../shared/system';
+import { normalizeDailyQuitSettings } from '../../shared/dailyQuit';
 import { normalizeDevToolsDebugPort } from '../../shared/devTools';
+import {
+  syncStoredLaunchSettings,
+  updateAutoLaunchSetting,
+  updateDailyLaunchSetting,
+} from '../dailyLaunch';
+import { scheduleDailyQuit } from '../dailyQuit';
 import {
   getMainAppSettings,
   setMainAppSetting,
@@ -82,18 +88,9 @@ let isPlaybackActive = false;
 let systemSuspended = false;
 let powerSaveBlockerId = -1;
 
-// 启动时同步开机自启动状态，确保注册表与设置一致
-// dev 模式下 Electron.app 为临时构建产物且未签名，macOS 会拒绝注册登录项，跳过避免报错
-/** 注册/取消开机自启动；Windows 给自启动项带 AUTO_START_ARG，插件据此认出自启。 */
-const applyLoginItemSettings = (openAtLogin: boolean) => {
-  if (!app.isPackaged) return;
-  if (process.platform === 'win32') {
-    app.setLoginItemSettings({ openAtLogin, args: [AUTO_START_ARG] });
-    return;
-  }
-  app.setLoginItemSettings({ openAtLogin });
-};
-applyLoginItemSettings(initialSettings.autoLaunch);
+// 启动时从同一份持久化设置校准登录项与计划任务；服务内部串行执行，
+// 不在此模块保存会被备份恢复绕过的副本。
+void syncStoredLaunchSettings();
 
 let win: BrowserWindow | null = null;
 let mainWindowStartup: Promise<void> | null = null;
@@ -425,9 +422,24 @@ export const registerMainWindowPreferenceHandlers = () => {
   });
 
   ipcRegistry.registerListener('update-auto-launch', (_event, enabled: boolean) => {
-    setMainAppSetting('autoLaunch', enabled);
-    // dev 模式下跳过登录项注册（未签名 app 必然被 macOS 拒绝），仅持久化设置
-    applyLoginItemSettings(enabled);
+    void updateAutoLaunchSetting(Boolean(enabled));
+  });
+
+  ipcRegistry.registerHandler('daily-launch:update', async (event, value: unknown) => {
+    if (!win || event.sender !== win.webContents) {
+      throw new Error('仅主窗口可以修改每日定时启动设置');
+    }
+    return updateDailyLaunchSetting(value);
+  });
+
+  ipcRegistry.registerHandler('daily-quit:update', async (event, value: unknown) => {
+    if (!win || event.sender !== win.webContents) {
+      throw new Error('仅主窗口可以修改每日定时退出设置');
+    }
+    const next = normalizeDailyQuitSettings(value);
+    setMainAppSetting('dailyQuit', next);
+    scheduleDailyQuit(next);
+    return { ok: true, settings: next };
   });
 
   ipcRegistry.registerListener('update-power-save-blocker', (_event, payload) => {

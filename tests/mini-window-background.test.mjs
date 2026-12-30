@@ -145,6 +145,16 @@ async function setup({ loadMiniPage = async () => {} } = {}) {
     './windowBackgroundThrottling': throttling,
     'node:os': { release: () => '25.0.0' },
     '../../shared/system': { AUTO_START_ARG: '--autostart' },
+    '../../shared/dailyQuit': {
+      DEFAULT_DAILY_QUIT_SETTINGS: { enabled: false, time: '22:00' },
+      normalizeDailyQuitSettings: (value) => value ?? { enabled: false, time: '22:00' },
+    },
+    '../dailyLaunch': {
+      syncStoredLaunchSettings: async () => ({ ok: true }),
+      updateAutoLaunchSetting: async () => ({ ok: true }),
+      updateDailyLaunchSetting: async () => ({ ok: true }),
+    },
+    '../dailyQuit': { scheduleDailyQuit: () => {} },
     path: { join },
     electron: {
       ipcMain: new EventEmitter(),

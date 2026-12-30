@@ -52,8 +52,27 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
       settings: imported,
     }),
   );
+  const dailyLaunchDefaults = { enabled: false, time: '08:00' };
+  const dailyQuitDefaults = { enabled: false, time: '22:00' };
   const mocks = {
     '../windowSizing': { MAIN_WINDOW_DEFAULT_SIZE: { width: 1150, height: 750 } },
+    // 每日定时启动/退出与关闭偏好无关：提供纯归一化桩，调度副作用记录为 no-op。
+    '../../shared/dailyLaunch': {
+      DEFAULT_DAILY_LAUNCH_SETTINGS: dailyLaunchDefaults,
+      normalizeDailyLaunchSettings: (value) => ({
+        enabled: value?.enabled === true,
+        time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value?.time ?? '')) ? value.time : '08:00',
+      }),
+    },
+    '../../shared/dailyQuit': {
+      DEFAULT_DAILY_QUIT_SETTINGS: dailyQuitDefaults,
+      normalizeDailyQuitSettings: (value) => ({
+        enabled: value?.enabled === true,
+        time: /^([01]\d|2[0-3]):[0-5]\d$/.test(String(value?.time ?? '')) ? value.time : '22:00',
+      }),
+    },
+    './dailyLaunch': { syncStoredLaunchSettings: async () => ({ ok: true }) },
+    './dailyQuit': { scheduleDailyQuit: () => {} },
     // 设置存储依赖的调试端口工具，本测试只验证关闭偏好，给最小默认值桩
     '../../shared/devTools': {
       DEFAULT_DEVTOOLS_DEBUG_PORT: 9223,
@@ -112,6 +131,8 @@ function setup({ saved, imported = {}, platform = 'darwin' } = {}) {
     );
     return module.exports;
   };
+  mocks['../shared/dailyLaunch'] = mocks['../../shared/dailyLaunch'];
+  mocks['../shared/dailyQuit'] = mocks['../../shared/dailyQuit'];
   mocks['../../shared/app'] = mocks['../shared/app'] = evaluate(compiled.app);
   mocks['../../shared/logging'] = mocks['../shared/logging'] = evaluate(compiled.logging);
   mocks['./objectSafety'] = mocks['../shared/objectSafety'] = evaluate(compiled.objectSafety);

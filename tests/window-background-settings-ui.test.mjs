@@ -42,6 +42,18 @@ function setup(platform = 'darwin', closeBehavior = 'tray') {
     closeBehavior,
     hideDockInBackground: false,
     hideMenuBarInBackground: false,
+    autoLaunch: false,
+    startMinimized: false,
+    dailyLaunch: { enabled: false, time: '08:00' },
+    dailyQuit: { enabled: false, time: '22:00' },
+    syncAutoLaunch() {},
+    syncStartMinimized() {},
+    async updateDailyLaunch() {
+      return { ok: true };
+    },
+    async updateDailyQuit() {
+      return { ok: true };
+    },
     syncCloseBehavior() {
       synced.push({
         closeBehavior: this.closeBehavior,

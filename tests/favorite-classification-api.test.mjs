@@ -583,7 +583,7 @@ test('渲染 extend 拒绝空或超过 50 个 ID，不借助上游分批发布�
     await rejectRenderer(api, api.getFavoriteAudioExtend(ids), /1 至 50/);
 });
 
-for (const [label, _url, method, args, data] of rendererCases) {
+for (const [label, , method, args, data] of rendererCases) {
   for (const [failure, extra] of [
     ['status=1 但 errcode 非零', { status: 1, errcode: 20017, errmsg: '业务拒绝' }],
     ['status=1 但 errcode 为负数', { status: 1, errcode: -1, errmsg: '业务拒绝' }],

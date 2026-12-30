@@ -170,12 +170,18 @@ test('metadata fallback splits filename only when tag title and artist are both 
       fs.writeFile(file, Buffer.from(file)),
     ),
   );
+  const [canonicalTitleOnlyPath, canonicalArtistOnlyPath, canonicalPlainPath] = await Promise.all([
+    fs.realpath(titleOnlyPath),
+    fs.realpath(artistOnlyPath),
+    fs.realpath(plainPath),
+  ]);
   const f = fixture(t);
   await pickPaths(f, [splitPath, titleOnlyPath, artistOnlyPath, plainPath]);
   f.setMetadata(async (file) => {
-    if (file === titleOnlyPath) return { title: 'Tag Title' };
-    if (file === artistOnlyPath) return { artist: 'Tag Artist' };
-    if (file === plainPath) throw new Error('bad tag');
+    // 扫描产出的是 realpath 规范路径；在 Windows 8.3 短路径或符号链接目录上可能与原始路径不同
+    if (file === canonicalTitleOnlyPath) return { title: 'Tag Title' };
+    if (file === canonicalArtistOnlyPath) return { artist: 'Tag Artist' };
+    if (file === canonicalPlainPath) throw new Error('bad tag');
     return {};
   });
   const result = await f.scan([splitPath, titleOnlyPath, artistOnlyPath, plainPath]);
@@ -294,10 +300,16 @@ test('read-upload-part returns base64 chunks and detects changed or missing file
   for (let i = 0; i < content.length; i += 1) content[i] = (i * 31) % 251;
   await fs.writeFile(filePath, content);
   const stat = await fs.stat(filePath);
-  const snapshot = { path: filePath, size: content.length, modified: Math.trunc(stat.mtimeMs) };
   const f = fixture(t);
   await pickPaths(f, [filePath]);
-  await f.scan([filePath]);
+  const scanned = await f.scan([filePath]);
+  assert.equal(scanned.files.length, 1);
+  // 上传端拿到的快照路径来自扫描结果，而不是用户选择时的原始路径
+  const snapshot = {
+    path: scanned.files[0].path,
+    size: content.length,
+    modified: Math.trunc(stat.mtimeMs),
+  };
 
   const first = await f.readPart({ ...snapshot, part: 1 });
   assert.equal(first.ok, true);

@@ -10,6 +10,13 @@
 /** Windows 自启动项写给应用的标记参数，用来区分「被自启动项拉起」和「手动打开」。 */
 export const AUTO_START_ARG = '--autostart';
 
+/**
+ * 已经运行的实例收到第二实例通知时，是否应保持安静。
+ * 登录自启项与每日计划任务都会带 AUTO_START_ARG 拉起进程；此时不应把主窗口/迷你窗唤到前台打扰用户。
+ */
+export const isAutostartActivationArgv = (argv: readonly string[]): boolean =>
+  argv.includes(AUTO_START_ARG);
+
 export interface BootInfo {
   /** 系统已连续运行的秒数。 */
   uptimeSec: number;

@@ -252,7 +252,12 @@ test('persistent grants enforce owner, mode, traversal, links and revocation', a
     grants.resolve('a', { ...ref, relativePath: '../outside' }),
     (e) => e.code === 'PATH_OUTSIDE_ROOT',
   );
-  await fs.symlink(root, path.join(data, 'link'));
+  // Windows 无符号链接权限时目录联接（junction）仍可验证越界解析拒绝
+  await fs.symlink(
+    root,
+    path.join(data, 'link'),
+    process.platform === 'win32' ? 'junction' : 'dir',
+  );
   await assert.rejects(
     grants.resolve('a', { ...ref, relativePath: 'link/file' }),
     (e) => e.code === 'PATH_OUTSIDE_ROOT',

@@ -1,4 +1,14 @@
 import { useThemeStore } from './theme';
+import {
+  DEFAULT_DAILY_LAUNCH_SETTINGS,
+  normalizeDailyLaunchSettings,
+  type DailyLaunchSettings,
+} from '../../shared/dailyLaunch';
+import {
+  DEFAULT_DAILY_QUIT_SETTINGS,
+  normalizeDailyQuitSettings,
+  type DailyQuitSettings,
+} from '../../shared/dailyQuit';
 import { emptyTitlebarLayout } from '../plugins/titlebar';
 import { emptyPlayerBarLayout } from '../layouts/playerBarActions';
 import { emptySidebarLayout } from '../layouts/sidebarLayout';
@@ -303,6 +313,8 @@ export const useSettingStore = defineStore('setting', {
     highDpiEnabled: false,
     dpiScale: 1,
     autoLaunch: false,
+    dailyLaunch: { ...DEFAULT_DAILY_LAUNCH_SETTINGS } as DailyLaunchSettings,
+    dailyQuit: { ...DEFAULT_DAILY_QUIT_SETTINGS } as DailyQuitSettings,
     startMinimized: false,
     logLevel: 'info' as AppLogLevel,
     logApiResponseBody: false,
@@ -653,6 +665,54 @@ export const useSettingStore = defineStore('setting', {
     syncAutoLaunch() {
       if (window.electron?.ipcRenderer) {
         window.electron.ipcRenderer.send('update-auto-launch', this.autoLaunch);
+      }
+    },
+    /** 更新每日定时启动设置：先本地生效，主进程同步系统计划任务失败时回滚。 */
+    async updateDailyLaunch(
+      patch: Partial<DailyLaunchSettings>,
+    ): Promise<{ ok: boolean; error?: string }> {
+      const ipc = window.electron?.ipcRenderer;
+      const previous = normalizeDailyLaunchSettings(this.dailyLaunch);
+      const next = normalizeDailyLaunchSettings({ ...previous, ...patch });
+      this.dailyLaunch = next;
+      if (!ipc?.invoke) return { ok: true };
+      try {
+        const result = await ipc.invoke('daily-launch:update', next);
+        if (!result?.ok) {
+          this.dailyLaunch = previous;
+          return {
+            ok: false,
+            error: typeof result?.error === 'string' ? result.error : undefined,
+          };
+        }
+        return { ok: true };
+      } catch (error) {
+        this.dailyLaunch = previous;
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
+      }
+    },
+    /** 更新每日定时退出设置：先本地生效，主进程保存/重排定时器失败时回滚。 */
+    async updateDailyQuit(
+      patch: Partial<DailyQuitSettings>,
+    ): Promise<{ ok: boolean; error?: string }> {
+      const ipc = window.electron?.ipcRenderer;
+      const previous = normalizeDailyQuitSettings(this.dailyQuit);
+      const next = normalizeDailyQuitSettings({ ...previous, ...patch });
+      this.dailyQuit = next;
+      if (!ipc?.invoke) return { ok: true };
+      try {
+        const result = await ipc.invoke('daily-quit:update', next);
+        if (!result?.ok) {
+          this.dailyQuit = previous;
+          return {
+            ok: false,
+            error: typeof result?.error === 'string' ? result.error : undefined,
+          };
+        }
+        return { ok: true };
+      } catch (error) {
+        this.dailyQuit = previous;
+        return { ok: false, error: error instanceof Error ? error.message : String(error) };
       }
     },
     syncStartMinimized() {

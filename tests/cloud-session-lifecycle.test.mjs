@@ -5,7 +5,6 @@ import { createRequire } from 'node:module';
 import { test } from 'node:test';
 import { transformSync } from 'esbuild';
 import * as vue from 'vue';
-import { useVModel } from '@vueuse/core';
 const { parse, compileScript } = createRequire(import.meta.url)('vue/compiler-sfc');
 const read = (path) => readFileSync(new URL(path, import.meta.url), 'utf8');
 function load(path, dependencies) {
@@ -25,10 +24,7 @@ function load(path, dependencies) {
   );
   return module.exports;
 }
-const object = load('../src/shared/object.ts', {});
 const session = load('../src/renderer/utils/userSession.ts', {});
-const extractors = load('../src/renderer/utils/extractors.ts', { '../../shared/object': object });
-const control = load('../src/renderer/tasks/taskControl.ts', {});
 const scripts = Object.fromEntries(
   [['page', '../src/renderer/views/Cloud.vue']].map(([kind, path]) => {
     const { descriptor } = parse(read(path));

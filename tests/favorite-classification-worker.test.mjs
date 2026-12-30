@@ -113,7 +113,7 @@ test('Worker 崩溃释放全部等待任务并给出异常提示（区别于主�
 
 test('Worker 崩溃或构造失败时自动降级主线程整理，postMessage 抛错不误删其他任务', async () => {
   // 1. 运行中崩溃降级：主线程计算结果被返回，且不向用户抛「已取消」
-  const { runtime, instances } = setup();
+  const { runtime } = setup();
   const fallbackResult = { ...result(), selectedKey: 'fallback' };
   const fallbackInstances = [];
   class FallbackFakeWorker {

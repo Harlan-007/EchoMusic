@@ -21,6 +21,10 @@ import { normalizeLogSettings, type AppLogLevel } from '../shared/logging';
 import { getStorePersistenceKey } from '../shared/storePersistence';
 import { isBlockedObjectKey } from '../shared/objectSafety';
 import { normalizeClosePreferences, type ClosePreferences } from '../shared/app';
+import { normalizeDailyLaunchSettings } from '../shared/dailyLaunch';
+import { syncStoredLaunchSettings } from './dailyLaunch';
+import { normalizeDailyQuitSettings } from '../shared/dailyQuit';
+import { scheduleDailyQuit } from './dailyQuit';
 import {
   SETTINGS_BACKUP_EXTENSION,
   SETTINGS_BACKUP_FORMAT,
@@ -801,6 +805,25 @@ const importSettingsBackupForOwner = async (
       for (const settingKey of booleanMainSettingKeys) {
         if (typeof importedSettings[settingKey] !== 'boolean') continue;
         setMainAppSetting(settingKey, importedSettings[settingKey]);
+      }
+      if (importedSettings.dailyLaunch !== undefined) {
+        setMainAppSetting(
+          'dailyLaunch',
+          normalizeDailyLaunchSettings(importedSettings.dailyLaunch),
+        );
+      }
+      if (
+        importedSettings.dailyLaunch !== undefined ||
+        typeof importedSettings.autoLaunch === 'boolean'
+      ) {
+        // 备份可能同时改变 Run 项与计划任务；从持久化设置重新校准，不能沿用内存缓存。
+        void syncStoredLaunchSettings();
+      }
+      if (importedSettings.dailyQuit !== undefined) {
+        const restoredDailyQuit = normalizeDailyQuitSettings(importedSettings.dailyQuit);
+        setMainAppSetting('dailyQuit', restoredDailyQuit);
+        // 备份恢复后按导入的每日定时退出配置重排/清理当前进程内的定时器。
+        scheduleDailyQuit(restoredDailyQuit);
       }
       if (
         typeof importedSettings.dpiScale === 'number' &&

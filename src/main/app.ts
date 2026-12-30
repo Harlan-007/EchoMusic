@@ -4,9 +4,13 @@ import log from './logger';
 import { startEventLoopMonitor, stopEventLoopMonitor } from './eventLoopMonitor';
 import { initApiServer } from './server';
 import { registerIpcHandlers } from './ipc';
-import { createWindow, getMainWindow, requestMainWindowClose } from './window';
+import { createWindow, getMainWindow, quitApplication, requestMainWindowClose } from './window';
 import { restoreActiveWindowMode, showMainWindowMode } from './window/modeController';
 import { setActiveWindowMode } from './window/mode';
+import { isAutostartActivationArgv } from '../shared/system';
+import { recordAutoStartToday, shouldSkipCurrentAutoStart } from './autoStartGuard';
+import { disposeDailyQuit, initializeDailyQuit } from './dailyQuit';
+import { getMainAppSettings } from './storage/settings';
 import { createDockMenu, destroyTray, initTray, refreshTray } from './tray';
 import {
   destroyDesktopLyricWindow,
@@ -115,7 +119,10 @@ if (!gotTheLock) {
       void setPluginSafeMode(true);
       setActiveWindowMode('main');
     }
-    if (!openedShareUrl) void restoreActiveWindowMode();
+    // 登录自启项/每日计划任务再次拉起进程时（应用已在运行）安静退出，不把窗口唤到前台。
+    if (openedShareUrl) return;
+    if (isAutostartActivationArgv(argv)) return;
+    void restoreActiveWindowMode();
   });
 
   // IPC handler 必须在窗口创建前注册
@@ -144,6 +151,15 @@ if (!gotTheLock) {
   });
 
   app.whenReady().then(async () => {
+    // 开机自启 + 每日定时同时开启时每天只自动启动一次：当天已由任一入口成功拉起过，
+    // 另一个入口再次触发时在创建窗口/初始化插件前安静退出，不重复开窗也不常驻托盘。
+    if (shouldSkipCurrentAutoStart(process.argv)) {
+      log.info('[DailyLaunch] Auto start already handled today; skipping duplicate launch');
+      app.quit();
+      return;
+    }
+    // 每日定时退出：每天到设定时间自动退出应用；休眠错过的时间点不补退。
+    initializeDailyQuit(getMainAppSettings().dailyQuit, quitApplication);
     try {
       await initializeNetworkSettings();
     } catch (error) {
@@ -247,6 +263,7 @@ if (!gotTheLock) {
     applyTaskbarShortcutIcon();
     await logMainMemory('after app icons');
     await createWindow();
+    recordAutoStartToday(process.argv);
     restoreTaskbarPlayer();
     restoreWallpaper();
     await logMainMemory('after main window');
@@ -316,6 +333,7 @@ if (!gotTheLock) {
     isExiting = true;
     event.preventDefault();
     stopEventLoopMonitor();
+    disposeDailyQuit();
     disposePowerMonitor?.();
     disposePowerMonitor = null;
     const skipPlayerCleanup = isUpdateInstallQuitRequested();

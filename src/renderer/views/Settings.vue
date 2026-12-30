@@ -239,6 +239,8 @@ const builtinSettingsSections = computed<SettingsRenderSection[]>(() => [
       ...(currentPlatform === 'darwin'
         ? ['后台运行时在 Dock 栏中隐藏', '后台运行时在菜单栏中隐藏', '隐藏图标']
         : []),
+      ...(currentPlatform === 'win32' ? ['每日定时启动', '定时启动', '计划任务'] : []),
+      ...['每日定时退出', '定时退出', '自动退出'],
       ...(currentPlatform === 'win32' ? ['任务栏封面预览'] : []),
       ...(currentPlatform === 'win32' ? ['任务栏播放进度条'] : []),
     ],

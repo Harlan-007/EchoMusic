@@ -17,6 +17,16 @@ import {
   normalizeTaskbarLyricSettings,
   type TaskbarLyricSettings,
 } from '../../shared/taskbar';
+import {
+  DEFAULT_DAILY_LAUNCH_SETTINGS,
+  normalizeDailyLaunchSettings,
+  type DailyLaunchSettings,
+} from '../../shared/dailyLaunch';
+import {
+  DEFAULT_DAILY_QUIT_SETTINGS,
+  normalizeDailyQuitSettings,
+  type DailyQuitSettings,
+} from '../../shared/dailyQuit';
 
 export type MainWindowState = {
   width: number;
@@ -42,6 +52,8 @@ export type MainAppSettings = ClosePreferences & {
   preventSleep: boolean;
   disableGpuAcceleration: boolean;
   autoLaunch: boolean;
+  dailyLaunch: DailyLaunchSettings;
+  dailyQuit: DailyQuitSettings;
   startMinimized: boolean;
   highDpiEnabled: boolean;
   dpiScale: number;
@@ -84,6 +96,8 @@ export const DEFAULT_MAIN_APP_SETTINGS: MainAppSettings = {
   preventSleep: true,
   disableGpuAcceleration: false,
   autoLaunch: false,
+  dailyLaunch: { ...DEFAULT_DAILY_LAUNCH_SETTINGS },
+  dailyQuit: { ...DEFAULT_DAILY_QUIT_SETTINGS },
   startMinimized: false,
   highDpiEnabled: false,
   dpiScale: 1,
@@ -132,6 +146,8 @@ export const getMainAppSettings = (): MainAppSettings => {
     ...normalizeClosePreferences(merged),
     taskbarLyric: normalizeTaskbarLyricSettings(saved?.taskbarLyric),
     wallpaper: normalizeWallpaperSettings(saved?.wallpaper),
+    dailyLaunch: normalizeDailyLaunchSettings(merged.dailyLaunch),
+    dailyQuit: normalizeDailyQuitSettings(merged.dailyQuit),
     windowState: {
       ...DEFAULT_MAIN_APP_SETTINGS.windowState,
       ...(saved?.windowState ?? {}),

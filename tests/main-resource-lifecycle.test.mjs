@@ -217,6 +217,12 @@ test('application shutdown waits for output resources and plugin processes befor
     './miniPlayer': { cleanupMiniPlayer() {} },
     './audioCapture': { destroyAudioCapture() {} },
     './mediaControls': { destroyMediaControls() {} },
+    '../shared/system': { isAutostartActivationArgv: () => false },
+    './autoStartGuard': { recordAutoStartToday() {}, shouldSkipCurrentAutoStart: () => false },
+    './dailyQuit': { disposeDailyQuit() {}, initializeDailyQuit() {} },
+    './storage/settings': {
+      getMainAppSettings: () => ({ dailyQuit: { enabled: false, time: '22:00' } }),
+    },
   });
   const immediates = [];
   compile('../src/main/app.ts', mocks, { setImmediate: (callback) => immediates.push(callback) });
